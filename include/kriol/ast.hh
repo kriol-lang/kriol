@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "qualified_name.hh"
 #include "type.hh"
 
 
@@ -36,7 +37,6 @@ namespace ast {
     class ImportSttmt;
     class ArrayAccessExpr;
     class MemberAccessExpr;
-    class QualifiedAccessExpr;
     class ArrayLiteralExpr;
     class ArrayRepeatExpr;
     class RecordLiteralExpr;
@@ -70,7 +70,6 @@ namespace ast {
         virtual void visit(ImportSttmt& node) = 0;
         virtual void visit(ArrayAccessExpr& node) = 0;
         virtual void visit(MemberAccessExpr& node) = 0;
-        virtual void visit(QualifiedAccessExpr& node) = 0;
         virtual void visit(ArrayLiteralExpr& node) = 0;
         virtual void visit(ArrayRepeatExpr& node) = 0;
         virtual void visit(RecordLiteralExpr& node) = 0;
@@ -268,8 +267,15 @@ namespace ast {
     class IdentExpr : public Expr {
     public:
         std::string Name;
+        // The module before '::', as in `module::name`; empty without one.
+        std::string Module;
+        // Set by sema to the full name of the global variable or the function
+        // it names; empty for a local variable or a built-in.
+        std::string FullName;
 
         IdentExpr(std::string Name) : Name(std::move(Name)) {}
+        // The name as the source writes it.
+        std::string SourceName() const { return qualifiedName(Module, Name); }
         void accept(Visitor& v) override { v.visit(*this); }
     };
 
@@ -303,18 +309,6 @@ namespace ast {
         MemberAccessExpr(std::unique_ptr<Expr> base, std::string member)
             : Base(std::move(base)), Member(std::move(member)) {
             Depth = 1 + depthOf(Base);
-        }
-        void accept(Visitor& v) override { v.visit(*this); }
-    };
-
-    class QualifiedAccessExpr : public Expr {
-    public:
-        std::unique_ptr<Expr> Qualifier;
-        std::string Member;
-
-        QualifiedAccessExpr(std::unique_ptr<Expr> qualifier, std::string member)
-            : Qualifier(std::move(qualifier)), Member(std::move(member)) {
-            Depth = 1 + depthOf(Qualifier);
         }
         void accept(Visitor& v) override { v.visit(*this); }
     };
@@ -411,9 +405,9 @@ namespace ast {
 
     class ImportSttmt : public Sttmt {
     public:
-        std::string Import;
+        std::string Module;
 
-        ImportSttmt(std::string Import) : Import(std::move(Import)) {}
+        ImportSttmt(std::string Module) : Module(std::move(Module)) {}
         void accept(Visitor& v) override { v.visit(*this); }
     };
 

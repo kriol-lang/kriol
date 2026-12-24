@@ -1,0 +1,9 @@
+
+
+
+
+
+
+fn tenta_falha() : Erru {
+    lansa Erru{mensagem = "falhou"};
+}

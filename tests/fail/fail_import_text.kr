@@ -1,0 +1,4 @@
+// expect: não se esperava um texto aqui; esperava-se um nome
+impristan "nada";
+
+fn inisiu() {}

@@ -1,0 +1,6 @@
+// expect: modulu.kr:2: erro: a função 'sekretu' não foi declarada
+impristan modulu;
+
+fn sekretu() {}
+
+fn inisiu() {}

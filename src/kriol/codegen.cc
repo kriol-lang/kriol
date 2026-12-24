@@ -662,15 +662,35 @@ static llvm::GlobalValue::LinkageTypes functionLinkage(const std::string& kriolN
 
 CodeGenVisitor::CodeGenVisitor(const std::string& moduleName)
     : Mod(std::make_unique<llvm::Module>(moduleName, Context)),
-      Builder(std::make_unique<llvm::IRBuilder<>>(Context))
+      Builder(std::make_unique<llvm::IRBuilder<>>(Context)),
+      CurrentSourceFile(moduleName)
 {
     initializeTargets();
 
-    // The runtime names the source file in its error messages; its own
-    // definition is weak, so this one wins when the runtime is linked in.
-    auto* name = Builder->CreateGlobalString(moduleName, "__kriol.source_name", 0, Mod.get());
+    // The runtime names the main source file in the errors that have no
+    // location; its own definition is weak, so this one wins when the runtime
+    // is linked in.
     new llvm::GlobalVariable(*Mod, llvm::PointerType::getUnqual(Context), true,
-                             llvm::GlobalValue::ExternalLinkage, name, "__kriol_source_name");
+                             llvm::GlobalValue::ExternalLinkage, sourceFileText(moduleName), "__kriol_source_name");
+}
+
+llvm::Constant* CodeGenVisitor::sourceFileText(const std::string& file) {
+    llvm::Constant*& text = SourceFileTexts[file];
+    if (!text) text = Builder->CreateGlobalString(file, "__kriol.source_name", 0, Mod.get());
+    return text;
+}
+
+// Laid out as the runtime's KriolLocation.
+llvm::Constant* CodeGenVisitor::sourceLocation(int lineNum) {
+    llvm::Constant*& location = SourceLocations[CurrentSourceFile + ":" + std::to_string(lineNum)];
+    if (location) return location;
+
+    auto* value = llvm::ConstantStruct::getAnon(
+        {sourceFileText(CurrentSourceFile), llvm::ConstantInt::get(llvm::Type::getInt32Ty(Context), lineNum)});
+    auto* global = new llvm::GlobalVariable(*Mod, value->getType(), /*isConstant=*/true,
+                                            llvm::GlobalValue::PrivateLinkage, value, "source.location");
+    global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    return location = global;
 }
 
 llvm::Type* CodeGenVisitor::mapType(const Type& t) {
@@ -928,14 +948,14 @@ void CodeGenVisitor::visit(VarDeclSttmt& node) {
             /*isConstant=*/false,
             llvm::GlobalValue::InternalLinkage,
             init,
-            llvmGlobalName(node.Name)
+            llvmGlobalName(CurrentModule->fullName(node.Name))
         );
 
-        GlobalVars[node.Name] = gv;
+        GlobalVars[CurrentModule->fullName(node.Name)] = gv;
 
         // Defer any initializer expression; emitted as stores at the top of inisiu
         if (node.Value)
-            DeferredGlobalInits.push_back({gv, node.Value.get(), node.Type});
+            DeferredGlobalInits.push_back({gv, node.Value.get(), node.Type, CurrentSourceFile});
 
         LastValue = nullptr;
         return;
@@ -1049,8 +1069,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckBounds() {
     if (auto* fn = Mod->getFunction("__kriol_check_bounds")) return fn;
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i64Ty  = llvm::Type::getInt64Ty(Context);
-    auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty}, false);
+    auto* ptrTy  = llvm::PointerType::getUnqual(Context);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_bounds", *Mod);
 }
 
@@ -1059,7 +1079,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckDiv() {
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i64Ty  = llvm::Type::getInt64Ty(Context);
     auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty, i32Ty}, false);
+    auto* ptrTy  = llvm::PointerType::getUnqual(Context);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_div", *Mod);
 }
 
@@ -1067,8 +1088,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckFloatDiv() {
     if (auto* fn = Mod->getFunction("__kriol_check_fdiv")) return fn;
     auto* voidTy   = llvm::Type::getVoidTy(Context);
     auto* doubleTy = llvm::Type::getDoubleTy(Context);
-    auto* i32Ty    = llvm::Type::getInt32Ty(Context);
-    auto* ftype    = llvm::FunctionType::get(voidTy, {doubleTy, i32Ty}, false);
+    auto* ptrTy    = llvm::PointerType::getUnqual(Context);
+    auto* ftype    = llvm::FunctionType::get(voidTy, {doubleTy, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_fdiv", *Mod);
 }
 
@@ -1085,7 +1106,7 @@ void CodeGenVisitor::emitDivGuard(llvm::Value* lhs, llvm::Value* rhs,
 
     if (operandType.isFloat()) {
         llvm::Value* divisor = Builder->CreateFPExt(rhs, llvm::Type::getDoubleTy(Context));
-        Builder->CreateCall(getOrDeclareKriolCheckFloatDiv(), {divisor, llvm::ConstantInt::get(i32Ty, lineNum)});
+        Builder->CreateCall(getOrDeclareKriolCheckFloatDiv(), {divisor, sourceLocation(lineNum)});
         return;
     }
 
@@ -1102,14 +1123,17 @@ void CodeGenVisitor::emitDivGuard(llvm::Value* lhs, llvm::Value* rhs,
         lhs64,
         rhs64,
         llvm::ConstantInt::get(i32Ty, signedBits),
-        llvm::ConstantInt::get(i32Ty, lineNum)
+        sourceLocation(lineNum)
     });
 }
 
-llvm::Value* CodeGenVisitor::getVariableStorage(const std::string& name) {
-    if (auto* alloca = lookupVar(name)) return alloca;
-    if (auto* gv = lookupGlobal(name)) return gv;
-    return nullptr;
+CodeGenVisitor::LValue CodeGenVisitor::resolveVariable(const IdentExpr& ident) {
+    if (!ident.FullName.empty()) {
+        auto* gv = lookupGlobal(ident.FullName);
+        return gv ? LValue{gv, gv->getValueType()} : LValue{};
+    }
+    auto* alloca = lookupVar(ident.Name);
+    return alloca ? LValue{alloca, alloca->getAllocatedType()} : LValue{};
 }
 
 llvm::Value* CodeGenVisitor::createArrayElementPtr(llvm::Value* storage,
@@ -1125,13 +1149,8 @@ CodeGenVisitor::LValue CodeGenVisitor::resolveLValue(ast::Expr* expr, bool allow
     if (auto* par = dynamic_cast<ParExpr*>(expr))
         return resolveLValue(par->Content.get(), allowTemporary);
 
-    if (auto* ident = dynamic_cast<IdentExpr*>(expr)) {
-        if (auto* alloca = lookupVar(ident->Name))
-            return {alloca, alloca->getAllocatedType()};
-        if (auto* gv = lookupGlobal(ident->Name))
-            return {gv, gv->getValueType()};
-        return {};
-    }
+    if (auto* ident = dynamic_cast<IdentExpr*>(expr))
+        return resolveVariable(*ident);
 
     if (auto* arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
         LValue base = resolveLValue(arr->Base.get(), allowTemporary);
@@ -1148,8 +1167,7 @@ CodeGenVisitor::LValue CodeGenVisitor::resolveLValue(ast::Expr* expr, bool allow
             indexType.isUnsignedInteger() ? Type::UnsignedInteger(64) : Type::SignedInteger(64));
 
         auto* sizeConst = llvm::ConstantInt::get(i64Ty, base.Type->getArrayNumElements());
-        auto* lineConst = llvm::ConstantInt::get(llvm::Type::getInt32Ty(Context), arr->LineNum);
-        Builder->CreateCall(getOrDeclareKriolCheckBounds(), {idx, sizeConst, lineConst});
+        Builder->CreateCall(getOrDeclareKriolCheckBounds(), {idx, sizeConst, sourceLocation(arr->LineNum)});
 
         llvm::Value* elemPtr = createArrayElementPtr(base.Ptr, base.Type, idx);
         return {elemPtr, base.Type->getArrayElementType()};
@@ -1203,10 +1221,6 @@ void CodeGenVisitor::visit(MemberAccessExpr& node) {
         : Builder->CreateLoad(field.Type, field.Ptr, "field." + node.Member);
 }
 
-void CodeGenVisitor::visit(QualifiedAccessExpr& node) {
-    LastValue = nullptr;
-}
-
 void CodeGenVisitor::visit(ArrayLiteralExpr& node) {
     LastValue = node.ResolvedType.isArray() ? emitAggregateAddress(&node, node.ResolvedType) : nullptr;
 }
@@ -1255,17 +1269,17 @@ void CodeGenVisitor::emitRecordLiteral(llvm::Value* dest, RecordLiteralExpr& nod
     LastValue = nullptr;
 }
 
-void CodeGenVisitor::registerRecord(ast::MoldaDeclSttmt& node) {
-    if (Records.count(node.Name)) return;
+void CodeGenVisitor::registerRecord(const std::string& fullName, ast::MoldaDeclSttmt& node) {
+    if (Records.count(fullName)) return;
 
     RecordInfo info;
-    info.llvmType = llvm::StructType::create(Context, "molda." + node.Name);
+    info.llvmType = llvm::StructType::create(Context, "molda." + fullName);
     for (auto& field : node.Fields) {
         if (!field) continue;
         info.fieldIndex[field->Name] = info.fields.size();
         info.fields.push_back(field.get());
     }
-    Records[node.Name] = std::move(info);
+    Records[fullName] = std::move(info);
 }
 
 llvm::StructType* CodeGenVisitor::failableResultType(const Type& valueType) {
@@ -1329,22 +1343,19 @@ llvm::Value* CodeGenVisitor::erruDefaultField(const std::string& name, int lineN
     if (name == prelude::ErrorKindField)
         return Builder->CreateGlobalString("lansa");
     if (name == prelude::ErrorFileField)
-        return Builder->CreateLoad(llvm::PointerType::getUnqual(Context), Mod->getNamedGlobal("__kriol_source_name"),
-                                   "error.file");
+        return sourceFileText(CurrentSourceFile);
     if (name == prelude::ErrorLineField)
         return llvm::ConstantInt::get(llvm::Type::getInt64Ty(Context), lineNum);
     return fallback;
 }
 
-llvm::Value* CodeGenVisitor::makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* line) {
+llvm::Value* CodeGenVisitor::makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* file, llvm::Value* line) {
     auto* erruTy = getOrCreateRecordType(prelude::ErrorTypeName);
     const auto& fields = Records.at(prelude::ErrorTypeName).fieldIndex;
-    auto* source = Builder->CreateLoad(llvm::PointerType::getUnqual(Context),
-                                       Mod->getNamedGlobal("__kriol_source_name"), "error.file");
     llvm::Value* erru = llvm::ConstantAggregateZero::get(erruTy);
     erru = Builder->CreateInsertValue(erru, message, {static_cast<unsigned>(fields.at(prelude::ErrorMessageField))});
     erru = Builder->CreateInsertValue(erru, kind, {static_cast<unsigned>(fields.at(prelude::ErrorKindField))});
-    erru = Builder->CreateInsertValue(erru, source, {static_cast<unsigned>(fields.at(prelude::ErrorFileField))});
+    erru = Builder->CreateInsertValue(erru, file, {static_cast<unsigned>(fields.at(prelude::ErrorFileField))});
     return Builder->CreateInsertValue(erru, line, {static_cast<unsigned>(fields.at(prelude::ErrorLineField))});
 }
 
@@ -1353,7 +1364,7 @@ llvm::Value* CodeGenVisitor::makeFailableResult(const Type& valueType, llvm::Val
                                                 const char* kind, int lineNum) {
     auto* resultTy = failableResultType(valueType);
     const unsigned erruIndex = resultTy->getNumElements() - 1;
-    llvm::Value* erru = makeErru(message, Builder->CreateGlobalString(kind),
+    llvm::Value* erru = makeErru(message, Builder->CreateGlobalString(kind), sourceFileText(CurrentSourceFile),
                                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(Context), lineNum));
 
     llvm::Value* result = llvm::ConstantAggregateZero::get(resultTy);
@@ -1367,28 +1378,28 @@ static llvm::Function* getOrDeclareRaise(llvm::Module& Mod, llvm::LLVMContext& C
     if (auto* fn = Mod.getFunction("__kriol_raise")) return fn;
     auto* ptrTy = llvm::PointerType::getUnqual(Context);
     auto* i32Ty = llvm::Type::getInt32Ty(Context);
-    auto* ftype = llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {ptrTy, ptrTy, i32Ty, i32Ty}, false);
+    auto* ftype = llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
     auto* fn = llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_raise", Mod);
     fn->addFnAttr(llvm::Attribute::NoReturn);
     return fn;
 }
 
-void CodeGenVisitor::emitRaise(llvm::Value* erru, llvm::Value* callLine) {
+void CodeGenVisitor::emitRaise(llvm::Value* erru, llvm::Value* call) {
     auto* i32Ty = llvm::Type::getInt32Ty(Context);
     auto* originLine = Builder->CreateTrunc(erruField(erru, prelude::ErrorLineField), i32Ty, "error.origin");
     Builder->CreateCall(getOrDeclareRaise(*Mod, Context),
                         {erruField(erru, prelude::ErrorMessageField), erruField(erru, prelude::ErrorKindField),
-                         originLine, callLine});
+                         erruField(erru, prelude::ErrorFileField), originLine, call});
     Builder->CreateUnreachable();
 }
 
-void CodeGenVisitor::emitFailure(llvm::Value* erruValue, llvm::Value* callLine) {
+void CodeGenVisitor::emitFailure(llvm::Value* erruValue, llvm::Value* call) {
     if (!SpiaFrames.empty()) {
-        emitFailureToSpia(erruValue, callLine);
+        emitFailureToSpia(erruValue, call);
         return;
     }
     if (!CurrentCanFail || CurrentIsMain || SempriDepth > 0) {
-        emitRaise(erruValue, callLine);
+        emitRaise(erruValue, call);
         return;
     }
 
@@ -1472,9 +1483,9 @@ void CodeGenVisitor::emitUnhandledFailureCheck(FunCallExpr& node) {
     Builder->SetInsertPoint(failBB);
     llvm::Value* error = Builder->CreateExtractValue(result, {resultTy->getNumElements() - 1}, "error");
     if (SpiaFrames.empty())
-        emitRaise(error, Builder->getInt32(node.LineNum));
+        emitRaise(error, sourceLocation(node.LineNum));
     else
-        emitFailure(error, Builder->getInt32(node.LineNum));
+        emitFailure(error, sourceLocation(node.LineNum));
 
     Builder->SetInsertPoint(okBB);
     LastValue = node.ResolvedType.isVoid() ? nullptr : Builder->CreateExtractValue(result, {1u}, "value");
@@ -1495,7 +1506,7 @@ void CodeGenVisitor::emitSpia(UnaryExpr& node) {
 
     Builder->SetInsertPoint(failBB);
     emitFailure(Builder->CreateExtractValue(result, {resultTy->getNumElements() - 1}, "error"),
-                Builder->getInt32(node.LineNum));
+                sourceLocation(node.LineNum));
 
     Builder->SetInsertPoint(okBB);
     LastValue = node.ResolvedType.isVoid() ? nullptr : Builder->CreateExtractValue(result, {1u}, "value");
@@ -1511,7 +1522,7 @@ CodeGenVisitor::FuncSig CodeGenVisitor::makeFuncSig(const ast::FuncDeclSttmt& no
 }
 
 llvm::Function* CodeGenVisitor::declareFunction(const ast::FuncDeclSttmt& node) {
-    const std::string name = llvmFunctionName(node.Name);
+    const std::string name = llvmFunctionName(CurrentModule->fullName(node.Name));
     if (auto* fn = Mod->getFunction(name)) return fn;
 
     std::vector<llvm::Type*> paramTypes;
@@ -1526,40 +1537,69 @@ llvm::Function* CodeGenVisitor::declareFunction(const ast::FuncDeclSttmt& node) 
 }
 
 void CodeGenVisitor::forwardDeclareFunc(ast::FuncDeclSttmt& node) {
-    FunctionSigs[llvmFunctionName(node.Name)] = makeFuncSig(node);
+    FunctionSigs[llvmFunctionName(CurrentModule->fullName(node.Name))] = makeFuncSig(node);
     declareFunction(node);
 }
 
+void CodeGenVisitor::emitProgram(const SourceModules& modules) {
+    registerRecord(prelude::ErrorTypeName, *ErrorTypeDecl);
+    for (const auto& module : modules)
+        emitModule(module);
+}
+
+// Every file comes after those it imports, so what it uses from them exists by now.
+void CodeGenVisitor::emitModule(const SourceModule& module) {
+    if (!module.Program) return;
+    CurrentModule = &module;
+    CurrentSourceFile = module.SourceFile;
+    const auto& declarations = module.Program->SttmtList;
+
+    for (auto& s : declarations)
+        if (auto* rec = dynamic_cast<MoldaDeclSttmt*>(s.get()))
+            registerRecord(module.fullName(rec->Name), *rec);
+
+    // Forward-declare all user functions so that forward calls and mutual
+    // recursion resolve in codegen.
+    for (auto& s : declarations)
+        if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
+            forwardDeclareFunc(*fn);
+
+    // Visit all variable declarations before the functions, so deferred global
+    // initializers are complete before main is emitted.
+    for (auto& s : declarations)
+        if (auto* v = dynamic_cast<VarDeclSttmt*>(s.get()))
+            v->accept(*this);
+
+    for (auto& s : declarations)
+        if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
+            fn->accept(*this);
+}
+
 void CodeGenVisitor::visit(BlockSttmt& node) {
-    // At program root forward-declare all user functions
-    // so that forward calls and mutual recursion resolve in codegen.
-    if (!CurrentFunction) {
-        registerRecord(*ErrorTypeDecl);
-        for (auto& s : node.SttmtList)
-            if (auto* rec = dynamic_cast<MoldaDeclSttmt*>(s.get()))
-                registerRecord(*rec);
-
-        for (auto& s : node.SttmtList)
-            if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
-                forwardDeclareFunc(*fn);
-
-        // Also visit all top-level variable declarations first so deferred
-        // global initializers are complete before main is emitted.
-        for (auto& s : node.SttmtList)
-            if (auto* v = dynamic_cast<VarDeclSttmt*>(s.get()))
-                v->accept(*this);
-    }
-
     pushScope();
-    for (auto& s : node.SttmtList) {
-        if (!s) continue;
-        // At the program root only function bodies are emitted; molda and
-        // variable declarations were handled in the prepass above, and sema
-        // rejects any other top-level statement before codegen runs.
-        if (!CurrentFunction && !dynamic_cast<FuncDeclSttmt*>(s.get())) continue;
-        s->accept(*this);
-    }
+    for (auto& s : node.SttmtList)
+        if (s) s->accept(*this);
     popScope();
+}
+
+// At the top of main: the files in import order, and the globals of each one in
+// the order it declares them.
+void CodeGenVisitor::emitDeferredGlobalInits() {
+    const std::string mainSourceFile = CurrentSourceFile;
+    for (auto& di : DeferredGlobalInits) {
+        CurrentSourceFile = di.SourceFile;
+        if (isAggregate(di.TargetType)) {
+            emitAggregateStore(di.Var, di.TargetType, di.InitExpr);
+            continue;
+        }
+        di.InitExpr->accept(*this);
+        if (LastValue) {
+            LastValue = coerceToType(LastValue, di.InitExpr->ResolvedType, di.TargetType);
+            Builder->CreateStore(LastValue, di.Var);
+        }
+    }
+    CurrentSourceFile = mainSourceFile;
+    DeferredGlobalInits.clear();
 }
 
 void CodeGenVisitor::visit(FuncArgs& node) {
@@ -1604,7 +1644,7 @@ static llvm::Function* emitWasiMainWrapper(
 
 void CodeGenVisitor::visit(FuncDeclSttmt& node) {
     bool isMain = (node.Name == "inisiu");
-    std::string name = llvmFunctionName(node.Name);
+    std::string name = llvmFunctionName(CurrentModule->fullName(node.Name));
 
     FuncSig sig = makeFuncSig(node);
     FunctionSigs[name] = sig;
@@ -1646,21 +1686,8 @@ void CodeGenVisitor::visit(FuncDeclSttmt& node) {
         Builder->CreateCall(gcInit, {});
     }
 
-    // Emit deferred global initializers at the top of inisiu (main)
-    if (isMain && !DeferredGlobalInits.empty()) {
-        for (auto& di : DeferredGlobalInits) {
-            if (isAggregate(di.TargetType)) {
-                emitAggregateStore(di.Var, di.TargetType, di.InitExpr);
-                continue;
-            }
-            di.InitExpr->accept(*this);
-            if (LastValue) {
-                LastValue = coerceToType(LastValue, di.InitExpr->ResolvedType, di.TargetType);
-                Builder->CreateStore(LastValue, di.Var);
-            }
-        }
-        DeferredGlobalInits.clear();
-    }
+    if (isMain)
+        emitDeferredGlobalInits();
 
     if (node.Body) node.Body->accept(*this);
     popScope();
@@ -1785,7 +1812,7 @@ void CodeGenVisitor::visit(ReturnSttmt& node) {
     if (node.Throws) {
         llvm::Value* erru = emitAggregateAddress(node.ReturnValue.get(), node.ReturnValue->ResolvedType);
         emitFailure(Builder->CreateLoad(getOrCreateRecordType(prelude::ErrorTypeName), erru, "erru"),
-                    Builder->getInt32(node.LineNum));
+                    sourceLocation(node.LineNum));
     } else if (isAggregate(CurrentReturnType)) {
         emitAggregateStore(CurrentReturnSlot, CurrentReturnType, node.ReturnValue.get());
         if (CurrentCanFail) {
@@ -1830,12 +1857,12 @@ void CodeGenVisitor::visit(FuncCallArgs& node) {
 void CodeGenVisitor::visit(FunCallExpr& node) {
     auto* callee = unwrapIdentExpr(node.Callee.get());
     if (!callee) { LastValue = nullptr; return; }
-    if (emitPreludeCall(node, callee->Name)) {
+    if (callee->FullName.empty() && emitPreludeCall(node, callee->Name)) {
         emitUnhandledFailureCheck(node);
         return;
     }
 
-    const std::string name = llvmFunctionName(callee->Name);
+    const std::string name = llvmFunctionName(callee->FullName);
     auto* fn = Mod->getFunction(name);
     if (!fn) { LastValue = nullptr; return; }
     auto sigIt = FunctionSigs.find(name);
@@ -1990,21 +2017,11 @@ void CodeGenVisitor::visit(ExprSttmt& node) {
 }
 
 void CodeGenVisitor::visit(IdentExpr& node) {
-    if (isAggregate(node.ResolvedType)) {
-        LastValue = getVariableStorage(node.Name);
-        return;
-    }
-    auto* alloca = lookupVar(node.Name);
-    if (alloca) {
-        LastValue = Builder->CreateLoad(alloca->getAllocatedType(), alloca, node.Name);
-        return;
-    }
-    auto* gv = lookupGlobal(node.Name);
-    if (gv) {
-        LastValue = Builder->CreateLoad(gv->getValueType(), gv, node.Name);
-        return;
-    }
-    LastValue = nullptr;
+    const LValue variable = resolveVariable(node);
+    if (!variable.Ptr || isAggregate(node.ResolvedType))
+        LastValue = variable.Ptr;
+    else
+        LastValue = Builder->CreateLoad(variable.Type, variable.Ptr, node.Name);
 }
 
 void CodeGenVisitor::visit(ParExpr& node) {
@@ -2089,7 +2106,7 @@ void CodeGenVisitor::visit(ForSttmt& node) {
 }
 
 void CodeGenVisitor::visit(ImportSttmt&) {
-    // TODO: Implement module imports
+    // The files a program imports are emitted on their own, before it.
 }
 
 void CodeGenVisitor::visit(CastExpr& node) {

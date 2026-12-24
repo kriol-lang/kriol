@@ -1,0 +1,4 @@
+// expect: 'impristan' só pode aparecer no início do ficheiro, antes das outras declarações
+fn inisiu() {
+    impristan nada;
+}

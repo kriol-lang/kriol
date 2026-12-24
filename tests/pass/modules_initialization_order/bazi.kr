@@ -1,0 +1,8 @@
+int kantu = 10;
+int primeru = rejista("bazi");
+
+fn rejista(textu nomi) int {
+    kantu += 1;
+    mostraln(nomi, " ", kantu);
+    divolvi kantu;
+}

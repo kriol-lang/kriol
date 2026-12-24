@@ -330,6 +330,7 @@ set(KRIOL_CORE_SOURCES
 
 set(KRIOL_LLVM_SOURCES
     src/kriol/cli.cc
+    src/kriol/module_loader.cc
     src/kriol/codegen.cc
     src/kriol/codegen_prelude.cc
     src/kriol/codegen_spia.cc

@@ -1,0 +1,4 @@
+// expect: main.kr:2: erro: o módulo 'modulu' é ambíguo: existem os ficheiros '
+impristan modulu;
+
+fn inisiu() {}

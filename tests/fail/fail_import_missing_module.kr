@@ -1,0 +1,4 @@
+// expect: fail_import_missing_module.kr:2: erro: o módulo 'nada' não existe; era esperado no ficheiro '
+impristan nada;
+
+fn inisiu() {}

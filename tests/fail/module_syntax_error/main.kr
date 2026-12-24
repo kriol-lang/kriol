@@ -1,0 +1,4 @@
+// expect: modulu.kr:9: erro: não se esperava ')' aqui
+impristan modulu;
+
+fn inisiu() {}

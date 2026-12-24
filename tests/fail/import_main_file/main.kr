@@ -1,0 +1,4 @@
+// expect: modulu.kr:1: erro: importação circular: 'main' importa 'modulu', que importa 'main'
+impristan modulu;
+
+fn inisiu() {}

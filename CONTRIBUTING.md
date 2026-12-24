@@ -87,7 +87,8 @@ A `<test>.kr.stdout` fixture is the exact output the program must write, and a
 `<test>.kr.stdin` fixture is its standard input. In `tests/fail` and
 `tests/panic`, a `// expect: <text>` line names the message that must be
 reported, and in `tests/panic` a `// exit: <code>` line names the exact exit
-status.
+status. A test that needs several files is a folder with a `main.kr` and the
+modules it imports.
 
 ## What needs a test
 

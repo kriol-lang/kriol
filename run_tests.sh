@@ -123,9 +123,10 @@ program_test() {
 }
 
 # ---- examples/*.kriol and tests/pass/*.kr: compile, run and compare output ----
+# A test of more than one file is a folder: main.kr and the modules it imports.
 shopt -s nullglob
-PROGRAMS=("$ROOT"/examples/*.kriol "$ROOT"/tests/pass/*.kr)
-PANICS=("$ROOT"/tests/panic/*.kr)
+PROGRAMS=("$ROOT"/examples/*.kriol "$ROOT"/tests/pass/*.kr "$ROOT"/tests/pass/*/main.kr)
+PANICS=("$ROOT"/tests/panic/*.kr "$ROOT"/tests/panic/*/main.kr)
 shopt -u nullglob
 
 for f in "${PROGRAMS[@]}"; do
@@ -412,6 +413,7 @@ rejects_with "cli: invalid optimization level" "o nível de otimização tem de 
 rejects_with "cli: unknown target" "não é suportado" --text 'fn inisiu() {}' --target sparc
 rejects_with "cli: unknown option" "a opção '--sem-isto' não existe" --sem-isto
 rejects_with "cli: option without a value" "falta o valor da opção '-o'" --text 'fn inisiu() {}' -o
+rejects_with "cli: import in --text" "impristan" --text 'impristan modulu; fn inisiu() {}'
 rejects_with "cli: two files" "está a mais" "$tmpdir/a.kriol" "$tmpdir/b.kriol"
 
 # KRIOL_VERSION (set by the CMake check target) is the version CMakeLists.txt declares.
@@ -450,6 +452,17 @@ else
     echo " FAIL"; record_failure "cli: --ignore-extension"
 fi
 
+# A file named without a folder looks for its modules in the current one.
+printf "  %-44s" "cli: import from the current folder"
+echo 'impristan modulu; fn inisiu() { mostraln(modulu::x); }' > "$tmpdir/main.kriol"
+echo 'int x = 7;' > "$tmpdir/modulu.kriol"
+if (cd "$tmpdir" && "$KRIOL" main.kriol -o program 2>/dev/null) && \
+   [ "$("$TIMEOUT" 5 "$tmpdir/program")" = "7" ]; then
+    echo " PASS"; pass=$((pass+1))
+else
+    echo " FAIL"; record_failure "cli: import from the current folder"
+fi
+
 printf "  %-44s" "cli: --emit-ir writes the IR"
 if "$KRIOL" --emit-ir --text 'fn inisiu() {}' -o "$tmpdir/program.ll" 2>/dev/null && \
    grep -Fq "define" "$tmpdir/program.ll"; then
@@ -462,7 +475,7 @@ rm -rf "$tmpdir"
 # ---- tests/fail/*.kr -------------------------------------------------------
 # A '// expect: <text>' line names a diagnostic the compiler must report.
 if [ -d "$ROOT/tests/fail" ]; then
-    for f in "$ROOT"/tests/fail/*.kr; do
+    for f in "$ROOT"/tests/fail/*.kr "$ROOT"/tests/fail/*/main.kr; do
         [ -f "$f" ] || continue
         printf "  %-44s" "$f"
         tmpbin=$(mktemp /tmp/kriol_fail_bin_XXXX)

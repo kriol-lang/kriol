@@ -6,6 +6,7 @@
 #include "constants.hh"
 #include "prelude.hh"
 #include "global_init_order.hh"
+#include "source_module.hh"
 
 #include <memory>
 #include <string>
@@ -36,10 +37,13 @@ namespace sema {
             bool canFail = false;
         };
 
-        // Known user-defined functions (name -> signature)
+        // Known user-defined functions (full name -> signature)
         std::unordered_map<std::string, FuncInfo> FunctionTable;
 
-        // Known record types (name -> fields), including the built-in Erru
+        // The global variables declared so far, in every file (full name -> type)
+        std::unordered_map<std::string, Type> GlobalTable;
+
+        // Known record types (full name -> fields), including the built-in Erru
         std::unordered_map<std::string, RecordInfo> RecordTable;
         std::unique_ptr<ast::MoldaDeclSttmt> ErrorTypeDecl = prelude::makeErrorTypeDecl();
 
@@ -79,6 +83,8 @@ namespace sema {
         // Aggregate literals codegen builds in their destination instead of a stack temporary.
         std::unordered_set<const ast::Expr*> InPlaceLiterals;
 
+        // For the globals of the current file: those of the files it imports
+        // already have their values when its own are initialized.
         GlobalInitOrder InitOrder;
 
         // Collected errors
@@ -87,12 +93,14 @@ namespace sema {
         // Collected warnings: problems that do not stop compilation
         std::vector<std::string> Warnings;
 
-        // Source file name, used for error location prefixes
-        std::string SourceFile;
+        // The file being analysed
+        const SourceModule* CurrentModule = nullptr;
+        // The modules the file being analysed imports
+        std::unordered_set<std::string> ImportedModules;
 
         // The "file:line: erro: " and "file:line: aviso: " message prefixes.
-        std::string errLoc(int lineNum) const { return DiagnosticPrefix(SourceFile, lineNum, "erro"); }
-        std::string warnLoc(int lineNum) const { return DiagnosticPrefix(SourceFile, lineNum, "aviso"); }
+        std::string errLoc(int lineNum) const { return DiagnosticPrefix(CurrentModule->SourceFile, lineNum, "erro"); }
+        std::string warnLoc(int lineNum) const { return DiagnosticPrefix(CurrentModule->SourceFile, lineNum, "aviso"); }
 
         // --- scope helpers ---
         void pushScope() {
@@ -150,6 +158,12 @@ namespace sema {
         bool atModuleScope() const { return FunctionDepth == 0 && SymbolScopes.size() == 1; }
         bool isGlobalName(const std::string& name) const;
         void noteVarUse(const std::string& name, int lineNum);
+        // The type of the variable `ident` names, or nothing after reporting
+        // that there is none: `undeclared` is the error for a name of this file.
+        std::optional<Type> resolveVariable(ast::IdentExpr& ident, int lineNum, const std::string& undeclared);
+        // The signature of the function `callee` names, or null after reporting
+        // that there is none.
+        const FuncInfo* resolveFunction(ast::IdentExpr& callee, int lineNum);
         void noteUserCall(const std::string& callee, int lineNum);
 
         // The call under any parentheses, or null if `expr` is not a call.
@@ -166,7 +180,21 @@ namespace sema {
         // `builtin` skips the reserved-name check, which rejects user
         // declarations of built-in types.
         void registerRecord(ast::MoldaDeclSttmt& node, bool builtin = false);
-        bool validateTypeKnown(const Type& type, int lineNum, const std::string& context);
+        void checkModule(const SourceModule& module);
+        void registerImports(const SourceModule& module);
+        void reportMisplacedImport(int lineNum);
+        // Reports an error unless this file imports `module`, to use its `item`.
+        bool requireImported(const std::string& module, const std::string& item, int lineNum);
+        void reportMissingItem(const std::string& module, const std::string& kind, const std::string& item,
+                               int lineNum);
+        // The full name of the record that `name` stands for in the source, or
+        // nothing after reporting that there is none: `undeclared` is the error
+        // for a name of this file.
+        std::optional<std::string> resolveRecordName(const std::string& name, int lineNum,
+                                                     const std::string& undeclared);
+        // Gives the records in `type` their full names, so it takes each type of
+        // the source only once. Returns false after reporting one that does not exist.
+        bool resolveType(Type& type, int lineNum, const std::string& context);
 
         // Approximate storage size of a value of `type` (ignores padding),
         // saturating instead of overflowing for huge arrays.
@@ -203,21 +231,22 @@ namespace sema {
                              const std::string& context);
 
         // Adds an error message to the error list
-        void addError(const std::string& msg) { Errors.push_back(msg); }
-        void addWarning(const std::string& msg) { Warnings.push_back(msg); }
+        void addError(const std::string& msg) { Errors.push_back(asWrittenInFile(msg)); }
+        void addWarning(const std::string& msg) { Warnings.push_back(asWrittenInFile(msg)); }
+
+        // Types carry the full names of their records, but a file names its own
+        // without the module: takes it out of the names quoted in a message.
+        std::string asWrittenInFile(std::string message) const;
 
     public:
         SemanticAnalyzer() = default;
 
-        // Entry point: walk the whole program AST and collect errors.
-        void Check(ast::BlockSttmt* program);
+        // Entry point: walk every file of the program and collect errors.
+        void Check(const SourceModules& modules);
 
         bool HasErrors() const { return !Errors.empty(); }
         const std::vector<std::string>& GetErrors() const { return Errors; }
         const std::vector<std::string>& GetWarnings() const { return Warnings; }
-
-        // Sets the source filename included in error location prefixes.
-        void SetSourceFile(const std::string& f) { SourceFile = f; }
 
         // --- visitor overrides ---
         void visit(ast::VarDeclSttmt&      node) override;
@@ -238,7 +267,6 @@ namespace sema {
         void visit(ast::ParExpr&           node) override;
         void visit(ast::ArrayAccessExpr&   node) override;
         void visit(ast::MemberAccessExpr&  node) override;
-        void visit(ast::QualifiedAccessExpr& node) override;
         void visit(ast::ArrayLiteralExpr&  node) override;
         void visit(ast::ArrayRepeatExpr&   node) override;
         void visit(ast::RecordLiteralExpr& node) override;

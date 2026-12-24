@@ -1,0 +1,5 @@
+molda Ponto { int x; }
+
+fn f(Ponto p) int {
+    divolvi p.z;
+}

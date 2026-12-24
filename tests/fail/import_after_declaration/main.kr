@@ -1,0 +1,6 @@
+// expect: main.kr:4: erro: 'impristan' só pode aparecer no início do ficheiro, antes das outras declarações
+int x = 1;
+
+impristan modulu;
+
+fn inisiu() {}

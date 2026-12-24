@@ -3,6 +3,7 @@
 
 #include "ast.hh"
 #include "prelude.hh"
+#include "source_module.hh"
 
 #include <string>
 #include <memory>
@@ -50,7 +51,7 @@ namespace ast {
         struct SpiaFrame {
             llvm::BasicBlock* CatchBB;   // oops, or the escape block when there is none
             llvm::AllocaInst* ErrSlot;   // Erru
-            llvm::AllocaInst* LineSlot;  // i32 line an escaping error is reported at
+            llvm::AllocaInst* CallSlot;  // the source location an escaping error is reported at
             ast::BlockSttmt* Sempri;     // may be null
             llvm::AllocaInst* RuntimeSlot = nullptr; // i1: the escape block was entered by a runtime error
             bool InOops = false;
@@ -75,7 +76,7 @@ namespace ast {
         // Scope stack: variable name -> AllocaInst*
         std::vector<std::unordered_map<std::string, llvm::AllocaInst*>> Scopes;
 
-        // Module-scope globals: variable name -> GlobalVariable*
+        // Module-scope globals: full name -> GlobalVariable*
         std::unordered_map<std::string, llvm::GlobalVariable*> GlobalVars;
 
         struct FuncSig {
@@ -105,8 +106,20 @@ namespace ast {
             // non-owning; AST outlives codegen
             kriol::ast::Expr*      InitExpr;
             Type                   TargetType;
+            std::string            SourceFile;
         };
         std::vector<DeferredGlobalInit> DeferredGlobalInits;
+
+        const SourceModule* CurrentModule = nullptr;
+        // The file of the code being emitted, for its runtime errors.
+        std::string CurrentSourceFile;
+        std::unordered_map<std::string, llvm::Constant*> SourceFileTexts;
+        // "file:line" -> the constant that holds it, shared by the checks of one line.
+        std::unordered_map<std::string, llvm::Constant*> SourceLocations;
+
+        llvm::Constant*      sourceFileText(const std::string& file);
+        // A pointer to the constant { file, line } the runtime reports an error at.
+        llvm::Constant*      sourceLocation(int lineNum);
 
         llvm::Type*          mapType(const Type& kriolType);
         llvm::StructType*    getOrCreateRecordType(const std::string& name);
@@ -115,7 +128,7 @@ namespace ast {
                                                llvm::Type* ty);
         llvm::AllocaInst*    lookupVar(const std::string& name);
         llvm::GlobalVariable* lookupGlobal(const std::string& name);
-        llvm::Value*         getVariableStorage(const std::string& name);
+        LValue               resolveVariable(const ast::IdentExpr& ident);
         llvm::Value*         createArrayElementPtr(llvm::Value* storage,
                                llvm::Type* arrayTy,
                                llvm::Value* index);
@@ -179,18 +192,18 @@ namespace ast {
                                         const char* kind, int lineNum);
         llvm::Value* erruField(llvm::Value* erru, const char* field);
         llvm::Value* erruDefaultField(const std::string& name, int lineNum, llvm::Value* fallback);
-        llvm::Value* makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* line);
+        llvm::Value* makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* file, llvm::Value* line);
         // Reports `erru` as unhandled, or throws it to an active spia, and ends the block.
-        // `callLine` is an i32, the line the error is reported at.
-        void emitRaise(llvm::Value* erru, llvm::Value* callLine);
+        // `call` is the sourceLocation the error is reported at.
+        void emitRaise(llvm::Value* erru, llvm::Value* call);
 
         // Sends the given Erru to the innermost enclosing oops, running the
         // sempri of each oops it leaves; without one, returns it to the caller
         // of a fallible function or raises it. Ends the current block.
-        void emitFailure(llvm::Value* erruValue, llvm::Value* callLine);
+        void emitFailure(llvm::Value* erruValue, llvm::Value* call);
         // A true i1 `cameThroughRuntime` raises the error instead of returning it.
-        void emitFailureToSpia(llvm::Value* erruValue, llvm::Value* callLine, llvm::Value* cameThroughRuntime = nullptr);
-        void emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* callLine, llvm::Value* cameThroughRuntime);
+        void emitFailureToSpia(llvm::Value* erruValue, llvm::Value* call, llvm::Value* cameThroughRuntime = nullptr);
+        void emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* call, llvm::Value* cameThroughRuntime);
         void emitSempri(const SpiaFrame& frame);
         // Emits the sempri with the enclosing spia blocks hidden, at compile time and at run time.
         void emitSempriCopy(ast::BlockSttmt& sempri);
@@ -222,7 +235,9 @@ namespace ast {
         // Forward-declare a user function in the LLVM module (type + name, no body).
         // Called in the program-root pre-pass so mutual/forward calls resolve.
         void forwardDeclareFunc(ast::FuncDeclSttmt& node);
-        void registerRecord(ast::MoldaDeclSttmt& node);
+        void registerRecord(const std::string& fullName, ast::MoldaDeclSttmt& node);
+        void emitModule(const SourceModule& module);
+        void emitDeferredGlobalInits();
 
         // Central scalar coercion table: convert v to targetTy.
         // Supported pairs: int->num (SIToFP), bool->int (ZExt),
@@ -257,6 +272,9 @@ namespace ast {
 
         explicit CodeGenVisitor(const std::string& moduleName);
 
+        /// Emits every file of a program that passed the semantic checks.
+        void emitProgram(const SourceModules& modules);
+
         /// Serialise the module as LLVM IR text.
         std::string emitIR();
 
@@ -284,7 +302,6 @@ namespace ast {
         void visit(ParExpr&           node) override;
         void visit(ArrayAccessExpr&   node) override;
         void visit(MemberAccessExpr&  node) override;
-        void visit(QualifiedAccessExpr& node) override;
         void visit(ArrayLiteralExpr&  node) override;
         void visit(ArrayRepeatExpr&   node) override;
         void visit(RecordLiteralExpr& node) override;

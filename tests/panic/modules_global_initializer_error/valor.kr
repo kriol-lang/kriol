@@ -1,0 +1,2 @@
+int zeru = 0;
+int rezultadu = 1 / zeru;

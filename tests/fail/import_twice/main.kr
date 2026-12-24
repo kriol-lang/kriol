@@ -1,0 +1,5 @@
+// expect: main.kr:3: erro: o módulo 'modulu' já foi importado neste ficheiro
+impristan modulu;
+impristan modulu;
+
+fn inisiu() {}

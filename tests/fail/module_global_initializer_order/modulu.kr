@@ -1,0 +1,6 @@
+int a = f();
+int b = 2;
+
+fn f() int {
+    divolvi b;
+}

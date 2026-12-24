@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -53,8 +55,37 @@ static int checkFileCompileAfterSyntaxError() {
     return status;
 }
 
+// The line a syntax error names must not depend on the file parsed before it.
+static int checkLinesAfterAnotherFile() {
+    fs::path first = writeSource("kriol_api_first.kriol", "fn inisiu() {\n}\n");
+    const std::pair<std::string, std::string> wrongFiles[] = {
+        {"\n\n\n)\n", ":4: erro: não se esperava ')' aqui"},
+        {"", ":1: erro: o código termina antes do esperado"},
+    };
+
+    int status = 0;
+    kriol::cli::CompileOptions options;
+    options.emitIR = true;
+    for (const auto& [source, expected] : wrongFiles) {
+        options.input = first.string();
+        kriol::cli::Compile(options);
+
+        fs::path wrong = writeSource("kriol_api_wrong.kriol", source);
+        options.input = wrong.string();
+        const auto result = kriol::cli::Compile(options);
+        fs::remove(wrong);
+        const std::string got = result.diagnostics.empty() ? "no error" : result.diagnostics[0];
+        if (got.find(expected) == std::string::npos) {
+            std::cerr << "expected '" << expected << "' after another file, got: " << got << '\n';
+            status = 1;
+        }
+    }
+    fs::remove(first);
+    return status;
+}
+
 int main() {
-    if (checkFileCompileAfterSyntaxError() != 0)
+    if (checkFileCompileAfterSyntaxError() != 0 || checkLinesAfterAnotherFile() != 0)
         return 1;
 
 #if !KRIOL_ENABLE_WASM

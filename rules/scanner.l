@@ -44,7 +44,7 @@
     };
 
     static constexpr WordToken WordTokens[] = {
-        {"fn", FN}, {"molda", MOLDA}, {"inpristan", IMPRISTAN},
+        {"fn", FN}, {"molda", MOLDA}, {"impristan", IMPRISTAN},
         {"si", SI}, {"sinon", SINON}, {"pa", PA}, {"nkuantu", NKUANTU},
         {"kebra", KEBRA}, {"kontinua", CONTINUA}, {"divolvi", DIVOLVI},
         {"lansa", LANSA}, {"spia", SPIA}, {"oops", OOPS}, {"sempri", SEMPRI},
@@ -205,6 +205,7 @@ void kriol_scanner_reset_state(void)
 {
     g_fstr_braces.clear();
     yy_start_stack_ptr = 0;
+    yylineno = 1;
     BEGIN(INITIAL);
 }
 

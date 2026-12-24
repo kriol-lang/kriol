@@ -151,7 +151,7 @@ void CodeGenVisitor::emitSpiaPop()
     Builder->CreateCall(fn);
 }
 
-// The frame's message is freed by the pop, so it is copied into Kriol text first.
+// The frame's texts are freed by the pop, so they are copied into Kriol text first.
 void CodeGenVisitor::emitCaughtRuntimeError(const SpiaFrame& frame)
 {
     auto* ptrTy = llvm::PointerType::getUnqual(Context);
@@ -163,22 +163,23 @@ void CodeGenVisitor::emitCaughtRuntimeError(const SpiaFrame& frame)
     auto* asText = Builder->CreateGlobalString("%s");
     auto* message = Builder->CreateCall(format, {asText, getter("__kriol_spia_message", ptrTy)}, "spia.message");
     auto* kind = Builder->CreateCall(format, {asText, getter("__kriol_spia_kind", ptrTy)}, "spia.kind");
+    auto* file = Builder->CreateCall(format, {asText, getter("__kriol_spia_file", ptrTy)}, "spia.file");
     auto* line = getter("__kriol_spia_line", i32Ty);
-    auto* callLine = getter("__kriol_spia_call_line", i32Ty);
+    auto* call = getter("__kriol_spia_call", ptrTy);
     emitSpiaPop();
     if (frame.RuntimeSlot)
         Builder->CreateStore(Builder->getTrue(), frame.RuntimeSlot);
-    Builder->CreateStore(makeErru(message, kind, Builder->CreateSExt(line, Builder->getInt64Ty())), frame.ErrSlot);
-    Builder->CreateStore(callLine, frame.LineSlot);
+    Builder->CreateStore(makeErru(message, kind, file, Builder->CreateSExt(line, Builder->getInt64Ty())), frame.ErrSlot);
+    Builder->CreateStore(call, frame.CallSlot);
     Builder->CreateBr(frame.CatchBB);
 }
 
-void CodeGenVisitor::emitFailureToSpia(llvm::Value* erruValue, llvm::Value* callLine, llvm::Value* cameThroughRuntime)
+void CodeGenVisitor::emitFailureToSpia(llvm::Value* erruValue, llvm::Value* call, llvm::Value* cameThroughRuntime)
 {
     const SpiaFrame frame = SpiaFrames.back();
     if (!frame.InOops) {
         Builder->CreateStore(erruValue, frame.ErrSlot);
-        Builder->CreateStore(callLine, frame.LineSlot);
+        Builder->CreateStore(call, frame.CallSlot);
         if (cameThroughRuntime && frame.RuntimeSlot)
             Builder->CreateStore(cameThroughRuntime, frame.RuntimeSlot);
         if (frame.RuntimeHandlerPushed)
@@ -190,20 +191,20 @@ void CodeGenVisitor::emitFailureToSpia(llvm::Value* erruValue, llvm::Value* call
     SpiaFrames.pop_back();
     if (frame.RuntimeHandlerPushed)
         emitSpiaPop();
-    emitSempriThenFail(frame, erruValue, callLine, cameThroughRuntime);
+    emitSempriThenFail(frame, erruValue, call, cameThroughRuntime);
     SpiaFrames.push_back(frame);
 }
 
-void CodeGenVisitor::emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* callLine,
+void CodeGenVisitor::emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* call,
                                         llvm::Value* cameThroughRuntime)
 {
     emitSempri(frame);
     if (!cameThroughRuntime) {
-        emitFailure(erruValue, callLine);
+        emitFailure(erruValue, call);
         return;
     }
     if (!SpiaFrames.empty()) {
-        emitFailureToSpia(erruValue, callLine, cameThroughRuntime);
+        emitFailureToSpia(erruValue, call, cameThroughRuntime);
         return;
     }
     auto* fn = Builder->GetInsertBlock()->getParent();
@@ -211,9 +212,9 @@ void CodeGenVisitor::emitSempriThenFail(const SpiaFrame& frame, llvm::Value* err
     auto* failBB = llvm::BasicBlock::Create(Context, "spia.fail", fn);
     Builder->CreateCondBr(cameThroughRuntime, raiseBB, failBB);
     Builder->SetInsertPoint(raiseBB);
-    emitRaise(erruValue, callLine);
+    emitRaise(erruValue, call);
     Builder->SetInsertPoint(failBB);
-    emitFailure(erruValue, callLine);
+    emitFailure(erruValue, call);
 }
 
 // Emitted where the spia is left, so the names declared inside it are hidden first.
@@ -297,8 +298,8 @@ void CodeGenVisitor::visit(SpiaSttmt& node)
     auto* fn = Builder->GetInsertBlock()->getParent();
     auto* erruTy = getOrCreateRecordType(prelude::ErrorTypeName);
     auto* errSlot = createEntryAlloca(fn, node.Oops ? node.ErrName : "spia.error", erruTy);
-    auto* lineSlot = createEntryAlloca(fn, "spia.line", llvm::Type::getInt32Ty(Context));
-    Builder->CreateStore(Builder->getInt32(node.LineNum), lineSlot);
+    auto* callSlot = createEntryAlloca(fn, "spia.call", llvm::PointerType::getUnqual(Context));
+    Builder->CreateStore(sourceLocation(node.LineNum), callSlot);
     llvm::AllocaInst* runtimeSlot = nullptr;
     if (!node.Oops || node.Sempri) {
         runtimeSlot = createEntryAlloca(fn, "spia.runtime", Builder->getInt1Ty());
@@ -314,7 +315,7 @@ void CodeGenVisitor::visit(SpiaSttmt& node)
         Builder->CreateBr(endBB);
     };
 
-    SpiaFrame body{catchBB, errSlot, lineSlot, node.Sempri.get(), runtimeSlot};
+    SpiaFrame body{catchBB, errSlot, callSlot, node.Sempri.get(), runtimeSlot};
     body.RuntimeHandlerPushed = true;
     body.ScopeDepth = Scopes.size();
     emitSpiaHandler(body);
@@ -332,7 +333,7 @@ void CodeGenVisitor::visit(SpiaSttmt& node)
         llvm::BasicBlock* oopsEscapeBB = nullptr;
         if (oops.RuntimeHandlerPushed) {
             oopsEscapeBB = llvm::BasicBlock::Create(Context, "spia.oops.escape", fn);
-            emitSpiaHandler({oopsEscapeBB, errSlot, lineSlot, nullptr, runtimeSlot});
+            emitSpiaHandler({oopsEscapeBB, errSlot, callSlot, nullptr, runtimeSlot});
         }
         SpiaFrames.push_back(oops);
         pushScope();
@@ -346,7 +347,7 @@ void CodeGenVisitor::visit(SpiaSttmt& node)
     }
     if (!node.Oops || node.Sempri)
         emitSempriThenFail(body, Builder->CreateLoad(erruTy, errSlot, "spia.error"),
-                           Builder->CreateLoad(Builder->getInt32Ty(), lineSlot, "spia.line"),
+                           Builder->CreateLoad(callSlot->getAllocatedType(), callSlot, "spia.call"),
                            Builder->CreateLoad(Builder->getInt1Ty(), runtimeSlot, "spia.runtime"));
 
     Builder->SetInsertPoint(endBB);

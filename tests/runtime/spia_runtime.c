@@ -21,6 +21,11 @@
 
 typedef struct KriolSpiaFrame KriolSpiaFrame;
 
+typedef struct {
+    const char* File;
+    int32_t Line;
+} KriolLocation;
+
 void __kriol_gc_init(void);
 char* __kriol_format(const char* fmt, ...);
 
@@ -28,39 +33,51 @@ KriolSpiaFrame* __kriol_spia_push(void* storage);
 void __kriol_spia_pop(void);
 const char* __kriol_spia_message(void);
 const char* __kriol_spia_kind(void);
+const char* __kriol_spia_file(void);
 int32_t __kriol_spia_line(void);
-_Noreturn void __kriol_spia_throw(const char* kind, const char* message, int32_t line, int32_t call_line);
+const KriolLocation* __kriol_spia_call(void);
+_Noreturn void __kriol_spia_throw(const char* kind, const char* message, const char* origin_file,
+                                  int32_t origin_line, const KriolLocation* call);
 int __kriol_spia_active(void);
 void* __kriol_sempri_enter(void);
 void __kriol_sempri_leave(void* previous);
-void __kriol_check_div(int64_t lhs, int64_t rhs, int32_t signed_bits, int32_t line);
-void __kriol_check_fdiv(double divisor, int32_t line);
-void __kriol_check_bounds(int64_t index, int64_t size, int line);
-void __kriol_assert(int cond, int line);
-_Noreturn void __kriol_exit(int64_t code, int32_t is_signed, int32_t line);
+void __kriol_check_div(int64_t lhs, int64_t rhs, int32_t signed_bits, const KriolLocation* at);
+void __kriol_check_fdiv(double divisor, const KriolLocation* at);
+void __kriol_check_bounds(int64_t index, int64_t size, const KriolLocation* at);
+void __kriol_assert(int cond, const KriolLocation* at);
+_Noreturn void __kriol_exit(int64_t code, int32_t is_signed, const KriolLocation* at);
 _Noreturn void __kriol_panic(const char* message);
-_Noreturn void __kriol_fail_at(const char* kind, const char* message, int32_t line);
-_Noreturn void __kriol_raise(const char* message, const char* kind, int32_t origin_line, int32_t call_line);
+_Noreturn void __kriol_fail_at(const char* kind, const char* message, const KriolLocation* at);
+_Noreturn void __kriol_raise(const char* message, const char* kind, const char* origin_file,
+                             int32_t origin_line, const KriolLocation* call);
 
 /* Generated code keeps each frame in the stack of the function that has the spia. */
 #define SPIA_STORAGE(name) _Alignas(KR_SPIA_FRAME_ALIGN) unsigned char name[KR_SPIA_FRAME_BYTES]
+
+/* Static, like the constants of the generated code: a location outlives any jump. */
+static const KriolLocation* at(int32_t line) {
+    static KriolLocation locations[1024];
+    CHECK(line >= 0 && (size_t)line < sizeof locations / sizeof *locations);
+    locations[line] = (KriolLocation){"modulu.kriol", line};
+    return &locations[line];
+}
 
 static jmp_buf* frame_jump(KriolSpiaFrame* frame) {
     return (jmp_buf*)frame;
 }
 
 __attribute__((noinline)) static void divide_by_zero(void) {
-    __kriol_spia_throw("divizon", "x", 7, 7);
+    __kriol_spia_throw("divizon", "x", "modulu.kriol", 7, at(7));
 }
 
 __attribute__((noinline)) static void fail_with(const char* kind, int32_t line) {
-    __kriol_spia_throw(kind, "inner", line, line);
+    __kriol_spia_throw(kind, "inner", "modulu.kriol", line, at(line));
 }
 
 __attribute__((noinline)) static void fail_with_stack_message(int32_t line) {
     char message[64];
     snprintf(message, sizeof message, "stack message %d", (int)line);
-    __kriol_spia_throw("indisi", message, line, line);
+    __kriol_spia_throw("indisi", message, "modulu.kriol", line, at(line));
 }
 
 __attribute__((noinline)) static void clobber_stack(void) {
@@ -159,7 +176,7 @@ static void kind_freed_after_the_throw_survives_the_jump(void) {
     SPIA_STORAGE(frame_storage);
     KriolSpiaFrame* frame = __kriol_spia_push(frame_storage);
     if (setjmp(*frame_jump(frame)) == 0) {
-        __kriol_spia_throw(kind, "heap kind", 30, 30);
+        __kriol_spia_throw(kind, "heap kind", "modulu.kriol", 30, at(30));
     }
     memset(kind, 'x', 7);
     free(kind);
@@ -188,6 +205,28 @@ static void repeated_throws_into_one_frame_keep_the_latest_error(void) {
     CHECK(__kriol_spia_line() == throw_count);
     __kriol_spia_pop();
     CHECK(!__kriol_spia_active());
+}
+
+/* An error raised in one file by a call in another keeps both. */
+static void a_caught_error_keeps_its_origin_and_its_call(void) {
+    char* volatile file = malloc(16);
+    CHECK(file != NULL);
+    memcpy(file, "origem.kriol", 13);
+
+    SPIA_STORAGE(frame_storage);
+    KriolSpiaFrame* frame = __kriol_spia_push(frame_storage);
+    if (setjmp(*frame_jump(frame)) == 0)
+        __kriol_raise("falhou", "lansa", file, 11, at(12));
+    memset(file, 'x', 12);
+    free(file);
+    CHECK(strcmp(__kriol_spia_file(), "origem.kriol") == 0);
+    CHECK(__kriol_spia_line() == 11);
+    CHECK(__kriol_spia_call() == at(12));
+    __kriol_spia_pop();
+}
+
+static void child_raise_runtime_error_without_a_file(const char* kind) {
+    __kriol_raise("falhou", kind, NULL, 0, at(12));
 }
 
 static void sempri_hides_the_enclosing_frames(void) {
@@ -255,20 +294,21 @@ static void expect_check_kind(void (*trigger)(void), const char* kind, const cha
         caught = 1;
         CHECK(strcmp(__kriol_spia_kind(), kind) == 0);
         CHECK(strcmp(__kriol_spia_message(), message) == 0);
+        CHECK(strcmp(__kriol_spia_file(), line == 0 ? "" : "modulu.kriol") == 0);
         CHECK(__kriol_spia_line() == line);
     }
     CHECK(caught);
     __kriol_spia_pop();
 }
 
-static void trigger_div(void) { __kriol_check_div(1, 0, 64, 3); }
-static void trigger_overflow(void) { __kriol_check_div(INT64_MIN, -1, 64, 4); }
-static void trigger_fdiv(void) { __kriol_check_fdiv(0.0, 5); }
-static void trigger_bounds(void) { __kriol_check_bounds(5, 3, 4); }
-static void trigger_assert(void) { __kriol_assert(0, 2); }
-static void trigger_fail_at(void) { __kriol_fail_at("paniku", "boom", 9); }
-static void trigger_raise(void) { __kriol_raise("falhou", "lansa", 11, 12); }
-static void trigger_zeroed_erru(void) { __kriol_raise(NULL, NULL, 0, 6); }
+static void trigger_div(void) { __kriol_check_div(1, 0, 64, at(3)); }
+static void trigger_overflow(void) { __kriol_check_div(INT64_MIN, -1, 64, at(4)); }
+static void trigger_fdiv(void) { __kriol_check_fdiv(0.0, at(5)); }
+static void trigger_bounds(void) { __kriol_check_bounds(5, 3, at(4)); }
+static void trigger_assert(void) { __kriol_assert(0, at(2)); }
+static void trigger_fail_at(void) { __kriol_fail_at("paniku", "boom", at(9)); }
+static void trigger_raise(void) { __kriol_raise("falhou", "lansa", "modulu.kriol", 11, at(12)); }
+static void trigger_zeroed_erru(void) { __kriol_raise(NULL, NULL, NULL, 0, at(6)); }
 
 static void runtime_checks_throw_with_their_kind(void) {
     expect_check_kind(trigger_div, "divizon", "divisão por zero", 3);
@@ -318,7 +358,7 @@ static void child_exit_out_of_range(const char* kind) {
     SPIA_STORAGE(frame_storage);
     KriolSpiaFrame* frame = __kriol_spia_push(frame_storage);
     if (setjmp(*frame_jump(frame)) == 0)
-        __kriol_exit(300, 1, 1);
+        __kriol_exit(300, 1, at(1));
     _exit(99);
 }
 
@@ -332,12 +372,12 @@ static void child_panic(const char* kind) {
 }
 
 static void child_raise_without_handler(const char* kind) {
-    __kriol_raise("falhou", kind, 11, 12);
+    __kriol_raise("falhou", kind, "origem.kriol", 11, at(12));
 }
 
 static void child_raise_zeroed_erru(const char* kind) {
     (void)kind;
-    __kriol_raise(NULL, NULL, 0, 6);
+    __kriol_raise(NULL, NULL, NULL, 0, at(6));
 }
 
 static void child_fail_in_sempri(const char* kind) {
@@ -346,7 +386,7 @@ static void child_fail_in_sempri(const char* kind) {
     KriolSpiaFrame* frame = __kriol_spia_push(frame_storage);
     if (setjmp(*frame_jump(frame)) == 0) {
         __kriol_sempri_enter();
-        __kriol_fail_at("divizon", "divisão por zero", 8);
+        __kriol_fail_at("divizon", "divisão por zero", at(8));
     }
     _exit(99);
 }
@@ -357,7 +397,7 @@ static void child_raise_in_sempri(const char* kind) {
     KriolSpiaFrame* frame = __kriol_spia_push(frame_storage);
     if (setjmp(*frame_jump(frame)) == 0) {
         __kriol_sempri_enter();
-        __kriol_raise("falhou", "lansa", 11, 12);
+        __kriol_raise("falhou", "lansa", "origem.kriol", 11, at(12));
     }
     _exit(99);
 }
@@ -370,25 +410,26 @@ static void expect_child(void (*body)(const char*), const char* kind, const char
 
 static void uncatchable_errors_still_terminate(void) {
     expect_child(child_exit_out_of_range, "",
-                 "kriol:1: erro de execução: o código de saída de 'sai' tem de estar entre 0 e 255, mas é 300\n");
+                 "modulu.kriol:1: erro de execução: o código de saída de 'sai' tem de estar entre 0 e 255, mas é 300\n");
     expect_child(child_panic, "", "kriol: erro de execução: x\n");
 }
 
 static void errors_in_a_sempri_terminate(void) {
-    expect_child(child_fail_in_sempri, "", "kriol:8: erro de execução: divisão por zero\n");
-    expect_child(child_raise_in_sempri, "", "kriol:12: erro não tratado: falhou\n");
+    expect_child(child_fail_in_sempri, "", "modulu.kriol:8: erro de execução: divisão por zero\n");
+    expect_child(child_raise_in_sempri, "", "modulu.kriol:12: erro não tratado: falhou\n");
 }
 
 static void raise_without_a_handler_reports_by_kind(void) {
     const char* runtime_kinds[] = {"divizon", "indisi", "konfirma", "paniku"};
     for (size_t i = 0; i < sizeof runtime_kinds / sizeof *runtime_kinds; ++i)
-        expect_child(child_raise_without_handler, runtime_kinds[i], "kriol:11: erro de execução: falhou\n");
+        expect_child(child_raise_without_handler, runtime_kinds[i], "origem.kriol:11: erro de execução: falhou\n");
 
     const char* value_kinds[] = {"lansa", "konverti", "toma"};
     for (size_t i = 0; i < sizeof value_kinds / sizeof *value_kinds; ++i)
-        expect_child(child_raise_without_handler, value_kinds[i], "kriol:12: erro não tratado: falhou\n");
+        expect_child(child_raise_without_handler, value_kinds[i], "modulu.kriol:12: erro não tratado: falhou\n");
 
-    expect_child(child_raise_zeroed_erru, "", "kriol:6: erro não tratado: \n");
+    expect_child(child_raise_runtime_error_without_a_file, "paniku", "kriol: erro de execução: falhou\n");
+    expect_child(child_raise_zeroed_erru, "", "modulu.kriol:6: erro não tratado: \n");
 }
 
 int main(void) {
@@ -400,6 +441,7 @@ int main(void) {
     kind_freed_after_the_throw_survives_the_jump();
     repeated_throws_into_one_frame_keep_the_latest_error();
     runtime_checks_throw_with_their_kind();
+    a_caught_error_keeps_its_origin_and_its_call();
     sempri_hides_the_enclosing_frames();
     nested_sempri_restore_their_floor();
     uncatchable_errors_still_terminate();

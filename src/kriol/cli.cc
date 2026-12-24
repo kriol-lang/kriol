@@ -4,6 +4,8 @@
 #include "../../include/kriol/sema.hh"
 #include "../../include/kriol/constants.hh"
 #include "../../include/kriol/diagnostic.hh"
+#include "../../include/kriol/module_loader.hh"
+#include "../../include/kriol/paths.hh"
 #include "../../include/kriol/words.hh"
 
 #include "../../include/external/argparse.hpp"
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 #include <llvm/Support/ManagedStatic.h>
 
@@ -31,8 +34,8 @@ extern FILE *yyin;
 
 extern int yyparse(kriol::ast::BlockSttmt** Program);
 extern int yylex_destroy(void);
-extern int yylineno;
 extern void kriol_scanner_reset_state(void);
+extern void kriol_parser_reset_state(void);
 extern void yyrestart(FILE* input_file);
 struct yy_buffer_state;
 typedef yy_buffer_state *YY_BUFFER_STATE;
@@ -41,13 +44,6 @@ extern void yy_delete_buffer(YY_BUFFER_STATE b);
 
 static std::string g_source_file;
 static std::vector<std::string> g_parse_errors;
-
-// Paths arrive as UTF-8 (main.cc converts the Windows command line), but
-// std::filesystem and the CRT read narrow strings in the ANSI code page there.
-static fs::path PathFromUtf8(const std::string& path)
-{
-    return fs::u8path(path);
-}
 
 static bool IsKnownTarget(const std::string& target)
 {
@@ -142,18 +138,10 @@ static ast::CodegenTarget ResolveTarget(const std::string& target)
 static FILE* OpenFileForRead(const std::string& filename)
 {
 #ifdef _WIN32
-    return _wfopen(PathFromUtf8(filename).c_str(), L"rb");
+    return _wfopen(pathFromUtf8(filename).c_str(), L"rb");
 #else
     return fopen(filename.c_str(), "rb");
 #endif
-}
-
-void cli::SetSourceFile(const std::string& filename) {
-    g_source_file = filename;
-}
-
-const std::string& cli::GetSourceFile() {
-    return g_source_file;
 }
 
 void cli::ReportParseError(int line, const std::string& message) {
@@ -259,22 +247,30 @@ void cli::Compiler::ParseArgs(int argc, const char* const* argv)
     Args.ignoreExtension = Parser->get<bool>("--ignore-extension");
 }
 
-ast::BlockSttmt* cli::KriolLangParserWrapper::ParseCode(
+cli::ParsedSource cli::KriolLangParserWrapper::ParseCode(
     const std::string& input,
-    CompileInputKind inputKind
+    CompileInputKind inputKind,
+    const std::string& sourceName
 )
 {
+    // The scanner and the parser keep their state in globals: a previous parse
+    // must leave neither its position nor its errors behind.
+    kriol_scanner_reset_state();
+    kriol_parser_reset_state();
+    g_source_file = sourceName;
+    g_parse_errors.clear();
+
     ast::BlockSttmt* program = nullptr;
     if (inputKind == CompileInputKind::File)
         ParseFile(input, &program);
     else
         ParseText(input, &program);
-    return program;
+    return {std::unique_ptr<ast::BlockSttmt>(program), std::exchange(g_parse_errors, {})};
 }
 
 void cli::Compiler::SaveCodeToFile(const std::string& code, const std::string& filename)
 {
-    std::ofstream file(PathFromUtf8(filename), std::ios::binary);
+    std::ofstream file(pathFromUtf8(filename), std::ios::binary);
     if (!file)
         cli::PrintErr("não foi possível criar o ficheiro '" + filename + "': " + std::strerror(errno), 1);
 
@@ -288,7 +284,7 @@ void cli::KriolLangParserWrapper::ParseFile(
     ast::BlockSttmt** program
 )
 {
-    const fs::path path = PathFromUtf8(filename);
+    const fs::path path = pathFromUtf8(filename);
 
     if (!fs::exists(path))
     {
@@ -314,13 +310,9 @@ void cli::KriolLangParserWrapper::ParseFile(
         rewind(file);
 
     // A previous parse may have stopped before the end of its input (an aborted
-    // parse or an exception), leaving buffered input and start conditions behind.
+    // parse or an exception), leaving buffered input behind.
     yyin = file;
     yyrestart(file);
-    kriol_scanner_reset_state();
-    cli::SetSourceFile(filename);
-    g_parse_errors.clear();
-    yylineno = 1;
     try {
         yyparse(program);
     } catch (...) {
@@ -335,13 +327,10 @@ void cli::KriolLangParserWrapper::ParseText(
     ast::BlockSttmt** program
 )
 {
-    kriol_scanner_reset_state();
     YY_BUFFER_STATE buffer = yy_scan_string(text.c_str());
     if (!buffer)
         cli::PrintErr("não foi possível ler o código indicado", 1);
 
-    g_parse_errors.clear();
-    yylineno = 1;
     try {
         yyparse(program);
     } catch (...) {
@@ -372,44 +361,33 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
     std::string sourceName = options.sourceName.empty()
         ? (options.inputKind == CompileInputKind::File ? options.input : "<memory>")
         : options.sourceName;
-    cli::SetSourceFile(sourceName);
 
-    ast::BlockSttmt *ProgramAST = KriolLangParserWrapper::ParseCode(
-        options.input,
-        options.inputKind
-    );
-    std::unique_ptr<ast::BlockSttmt> ProgramNode(ProgramAST);
-
-    if (!g_parse_errors.empty())
+    LoadedProgram program = loadProgram(options.input, options.inputKind, sourceName);
+    if (!program.errors.empty())
     {
-        result.diagnostics = std::move(g_parse_errors);
-        g_parse_errors.clear();
+        result.diagnostics = std::move(program.errors);
         return result;
     }
 
-    if (ProgramNode)
+    kriol::sema::SemanticAnalyzer sema;
+    sema.Check(program.modules);
+    if (sema.HasErrors())
     {
-        kriol::sema::SemanticAnalyzer sema;
-        sema.SetSourceFile(sourceName);
-        sema.Check(ProgramNode.get());
-        if (sema.HasErrors())
-        {
-            result.diagnostics = sema.GetErrors();
-            return result;
-        }
-        if (options.strict && !sema.GetWarnings().empty())
-        {
-            result.diagnostics = sema.GetWarnings();
-            return result;
-        }
-        result.warnings = sema.GetWarnings();
+        result.diagnostics = sema.GetErrors();
+        return result;
     }
+    if (options.strict && !sema.GetWarnings().empty())
+    {
+        result.diagnostics = sema.GetWarnings();
+        return result;
+    }
+    result.warnings = sema.GetWarnings();
 
     ast::CodegenTarget Target = ResolveTarget(options.target);
 
     ast::CodeGenVisitor codegenVisitor(sourceName);
     codegenVisitor.CurrentTarget = Target;
-    if (ProgramNode) ProgramNode->accept(codegenVisitor);
+    codegenVisitor.emitProgram(program.modules);
 
     if (options.emitIR)
     {
@@ -433,7 +411,7 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
 
     std::string outfile = options.outfile != "" ? options.outfile : defaultOutfile;
     // Windows only runs programs that carry an .exe extension.
-    if (windowsExecutable && !PathFromUtf8(outfile).has_extension())
+    if (windowsExecutable && !pathFromUtf8(outfile).has_extension())
         outfile += ".exe";
 
     ast::EmitOptions emitOptions = {.Target = Target, .OptLevel = options.optLevel};
@@ -455,7 +433,7 @@ void cli::Compiler::ValidateInput() const
     if (Args.inputKind != CompileInputKind::File || Args.ignoreExtension)
         return;
 
-    const std::string extension = PathFromUtf8(Args.input).extension().u8string();
+    const std::string extension = pathToUtf8(pathFromUtf8(Args.input).extension());
     const bool supported = extension == "." + std::string(KR_STANDARD_FILE_EXTENSION) ||
                            extension == "." + std::string(KR_ALTERNATIVE_FILE_EXTENSION);
     if (!supported)

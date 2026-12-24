@@ -1,0 +1,10 @@
+// A module gets its globals before the files that import it, and only once.
+impristan skerda;
+impristan direita;
+impristan bazi;
+
+int prinsipal = bazi::rejista("prinsipal");
+
+fn inisiu() {
+    mostraln(prinsipal);
+}

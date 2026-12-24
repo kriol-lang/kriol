@@ -1,0 +1,9 @@
+
+fn lansa_erru() : Erru {
+    lansa Erru{mensagem = "falhou"};
+}
+
+fn dividi_pa_zeru() {
+    int zeru = 0;
+    mostraln(1 / zeru);
+}

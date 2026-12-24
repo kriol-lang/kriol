@@ -1,0 +1,14 @@
+impristan matimatika;
+
+molda Ponto { int x; int y; }
+molda Rekta { Ponto kumesu; Ponto fin; }
+
+Rekta rekta = Rekta{kumesu = orijen(), fin = Ponto{x = 3, y = 4}};
+
+fn orijen() Ponto {
+    divolvi Ponto{x = 0, y = 0};
+}
+
+fn tamanhu(Rekta r) int {
+    divolvi matimatika::soma(r.fin.x - r.kumesu.x, r.fin.y - r.kumesu.y);
+}

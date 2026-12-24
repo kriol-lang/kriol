@@ -1,0 +1,4 @@
+// expect: modulu.kr:4: erro: dentro do módulo 'modulu' escreve só 'x', sem o nome do módulo
+impristan modulu;
+
+fn inisiu() {}
