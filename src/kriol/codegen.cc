@@ -662,15 +662,35 @@ static llvm::GlobalValue::LinkageTypes functionLinkage(const std::string& kriolN
 
 CodeGenVisitor::CodeGenVisitor(const std::string& moduleName)
     : Mod(std::make_unique<llvm::Module>(moduleName, Context)),
-      Builder(std::make_unique<llvm::IRBuilder<>>(Context))
+      Builder(std::make_unique<llvm::IRBuilder<>>(Context)),
+      CurrentSourceFile(moduleName)
 {
     initializeTargets();
 
-    // The runtime names the source file in its error messages; its own
-    // definition is weak, so this one wins when the runtime is linked in.
-    auto* name = Builder->CreateGlobalString(moduleName, "__kriol.source_name", 0, Mod.get());
+    // The runtime names the main source file in the errors that have no
+    // location; its own definition is weak, so this one wins when the runtime
+    // is linked in.
     new llvm::GlobalVariable(*Mod, llvm::PointerType::getUnqual(Context), true,
-                             llvm::GlobalValue::ExternalLinkage, name, "__kriol_source_name");
+                             llvm::GlobalValue::ExternalLinkage, sourceFileText(moduleName), "__kriol_source_name");
+}
+
+llvm::Constant* CodeGenVisitor::sourceFileText(const std::string& file) {
+    llvm::Constant*& text = SourceFileTexts[file];
+    if (!text) text = Builder->CreateGlobalString(file, "__kriol.source_name", 0, Mod.get());
+    return text;
+}
+
+// Laid out as the runtime's KriolLocation.
+llvm::Constant* CodeGenVisitor::sourceLocation(int lineNum) {
+    llvm::Constant*& location = SourceLocations[CurrentSourceFile + ":" + std::to_string(lineNum)];
+    if (location) return location;
+
+    auto* value = llvm::ConstantStruct::getAnon(
+        {sourceFileText(CurrentSourceFile), llvm::ConstantInt::get(llvm::Type::getInt32Ty(Context), lineNum)});
+    auto* global = new llvm::GlobalVariable(*Mod, value->getType(), /*isConstant=*/true,
+                                            llvm::GlobalValue::PrivateLinkage, value, "source.location");
+    global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    return location = global;
 }
 
 llvm::Type* CodeGenVisitor::mapType(const Type& t) {
@@ -1049,8 +1069,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckBounds() {
     if (auto* fn = Mod->getFunction("__kriol_check_bounds")) return fn;
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i64Ty  = llvm::Type::getInt64Ty(Context);
-    auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty}, false);
+    auto* ptrTy  = llvm::PointerType::getUnqual(Context);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_bounds", *Mod);
 }
 
@@ -1059,7 +1079,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckDiv() {
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i64Ty  = llvm::Type::getInt64Ty(Context);
     auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty, i32Ty}, false);
+    auto* ptrTy  = llvm::PointerType::getUnqual(Context);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i64Ty, i32Ty, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_div", *Mod);
 }
 
@@ -1067,8 +1088,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareKriolCheckFloatDiv() {
     if (auto* fn = Mod->getFunction("__kriol_check_fdiv")) return fn;
     auto* voidTy   = llvm::Type::getVoidTy(Context);
     auto* doubleTy = llvm::Type::getDoubleTy(Context);
-    auto* i32Ty    = llvm::Type::getInt32Ty(Context);
-    auto* ftype    = llvm::FunctionType::get(voidTy, {doubleTy, i32Ty}, false);
+    auto* ptrTy    = llvm::PointerType::getUnqual(Context);
+    auto* ftype    = llvm::FunctionType::get(voidTy, {doubleTy, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_check_fdiv", *Mod);
 }
 
@@ -1085,7 +1106,7 @@ void CodeGenVisitor::emitDivGuard(llvm::Value* lhs, llvm::Value* rhs,
 
     if (operandType.isFloat()) {
         llvm::Value* divisor = Builder->CreateFPExt(rhs, llvm::Type::getDoubleTy(Context));
-        Builder->CreateCall(getOrDeclareKriolCheckFloatDiv(), {divisor, llvm::ConstantInt::get(i32Ty, lineNum)});
+        Builder->CreateCall(getOrDeclareKriolCheckFloatDiv(), {divisor, sourceLocation(lineNum)});
         return;
     }
 
@@ -1102,7 +1123,7 @@ void CodeGenVisitor::emitDivGuard(llvm::Value* lhs, llvm::Value* rhs,
         lhs64,
         rhs64,
         llvm::ConstantInt::get(i32Ty, signedBits),
-        llvm::ConstantInt::get(i32Ty, lineNum)
+        sourceLocation(lineNum)
     });
 }
 
@@ -1148,8 +1169,7 @@ CodeGenVisitor::LValue CodeGenVisitor::resolveLValue(ast::Expr* expr, bool allow
             indexType.isUnsignedInteger() ? Type::UnsignedInteger(64) : Type::SignedInteger(64));
 
         auto* sizeConst = llvm::ConstantInt::get(i64Ty, base.Type->getArrayNumElements());
-        auto* lineConst = llvm::ConstantInt::get(llvm::Type::getInt32Ty(Context), arr->LineNum);
-        Builder->CreateCall(getOrDeclareKriolCheckBounds(), {idx, sizeConst, lineConst});
+        Builder->CreateCall(getOrDeclareKriolCheckBounds(), {idx, sizeConst, sourceLocation(arr->LineNum)});
 
         llvm::Value* elemPtr = createArrayElementPtr(base.Ptr, base.Type, idx);
         return {elemPtr, base.Type->getArrayElementType()};
@@ -1329,22 +1349,19 @@ llvm::Value* CodeGenVisitor::erruDefaultField(const std::string& name, int lineN
     if (name == prelude::ErrorKindField)
         return Builder->CreateGlobalString("lansa");
     if (name == prelude::ErrorFileField)
-        return Builder->CreateLoad(llvm::PointerType::getUnqual(Context), Mod->getNamedGlobal("__kriol_source_name"),
-                                   "error.file");
+        return sourceFileText(CurrentSourceFile);
     if (name == prelude::ErrorLineField)
         return llvm::ConstantInt::get(llvm::Type::getInt64Ty(Context), lineNum);
     return fallback;
 }
 
-llvm::Value* CodeGenVisitor::makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* line) {
+llvm::Value* CodeGenVisitor::makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* file, llvm::Value* line) {
     auto* erruTy = getOrCreateRecordType(prelude::ErrorTypeName);
     const auto& fields = Records.at(prelude::ErrorTypeName).fieldIndex;
-    auto* source = Builder->CreateLoad(llvm::PointerType::getUnqual(Context),
-                                       Mod->getNamedGlobal("__kriol_source_name"), "error.file");
     llvm::Value* erru = llvm::ConstantAggregateZero::get(erruTy);
     erru = Builder->CreateInsertValue(erru, message, {static_cast<unsigned>(fields.at(prelude::ErrorMessageField))});
     erru = Builder->CreateInsertValue(erru, kind, {static_cast<unsigned>(fields.at(prelude::ErrorKindField))});
-    erru = Builder->CreateInsertValue(erru, source, {static_cast<unsigned>(fields.at(prelude::ErrorFileField))});
+    erru = Builder->CreateInsertValue(erru, file, {static_cast<unsigned>(fields.at(prelude::ErrorFileField))});
     return Builder->CreateInsertValue(erru, line, {static_cast<unsigned>(fields.at(prelude::ErrorLineField))});
 }
 
@@ -1353,7 +1370,7 @@ llvm::Value* CodeGenVisitor::makeFailableResult(const Type& valueType, llvm::Val
                                                 const char* kind, int lineNum) {
     auto* resultTy = failableResultType(valueType);
     const unsigned erruIndex = resultTy->getNumElements() - 1;
-    llvm::Value* erru = makeErru(message, Builder->CreateGlobalString(kind),
+    llvm::Value* erru = makeErru(message, Builder->CreateGlobalString(kind), sourceFileText(CurrentSourceFile),
                                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(Context), lineNum));
 
     llvm::Value* result = llvm::ConstantAggregateZero::get(resultTy);
@@ -1367,28 +1384,28 @@ static llvm::Function* getOrDeclareRaise(llvm::Module& Mod, llvm::LLVMContext& C
     if (auto* fn = Mod.getFunction("__kriol_raise")) return fn;
     auto* ptrTy = llvm::PointerType::getUnqual(Context);
     auto* i32Ty = llvm::Type::getInt32Ty(Context);
-    auto* ftype = llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {ptrTy, ptrTy, i32Ty, i32Ty}, false);
+    auto* ftype = llvm::FunctionType::get(llvm::Type::getVoidTy(Context), {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
     auto* fn = llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_raise", Mod);
     fn->addFnAttr(llvm::Attribute::NoReturn);
     return fn;
 }
 
-void CodeGenVisitor::emitRaise(llvm::Value* erru, llvm::Value* callLine) {
+void CodeGenVisitor::emitRaise(llvm::Value* erru, llvm::Value* call) {
     auto* i32Ty = llvm::Type::getInt32Ty(Context);
     auto* originLine = Builder->CreateTrunc(erruField(erru, prelude::ErrorLineField), i32Ty, "error.origin");
     Builder->CreateCall(getOrDeclareRaise(*Mod, Context),
                         {erruField(erru, prelude::ErrorMessageField), erruField(erru, prelude::ErrorKindField),
-                         originLine, callLine});
+                         erruField(erru, prelude::ErrorFileField), originLine, call});
     Builder->CreateUnreachable();
 }
 
-void CodeGenVisitor::emitFailure(llvm::Value* erruValue, llvm::Value* callLine) {
+void CodeGenVisitor::emitFailure(llvm::Value* erruValue, llvm::Value* call) {
     if (!SpiaFrames.empty()) {
-        emitFailureToSpia(erruValue, callLine);
+        emitFailureToSpia(erruValue, call);
         return;
     }
     if (!CurrentCanFail || CurrentIsMain || SempriDepth > 0) {
-        emitRaise(erruValue, callLine);
+        emitRaise(erruValue, call);
         return;
     }
 
@@ -1472,9 +1489,9 @@ void CodeGenVisitor::emitUnhandledFailureCheck(FunCallExpr& node) {
     Builder->SetInsertPoint(failBB);
     llvm::Value* error = Builder->CreateExtractValue(result, {resultTy->getNumElements() - 1}, "error");
     if (SpiaFrames.empty())
-        emitRaise(error, Builder->getInt32(node.LineNum));
+        emitRaise(error, sourceLocation(node.LineNum));
     else
-        emitFailure(error, Builder->getInt32(node.LineNum));
+        emitFailure(error, sourceLocation(node.LineNum));
 
     Builder->SetInsertPoint(okBB);
     LastValue = node.ResolvedType.isVoid() ? nullptr : Builder->CreateExtractValue(result, {1u}, "value");
@@ -1495,7 +1512,7 @@ void CodeGenVisitor::emitSpia(UnaryExpr& node) {
 
     Builder->SetInsertPoint(failBB);
     emitFailure(Builder->CreateExtractValue(result, {resultTy->getNumElements() - 1}, "error"),
-                Builder->getInt32(node.LineNum));
+                sourceLocation(node.LineNum));
 
     Builder->SetInsertPoint(okBB);
     LastValue = node.ResolvedType.isVoid() ? nullptr : Builder->CreateExtractValue(result, {1u}, "value");
@@ -1785,7 +1802,7 @@ void CodeGenVisitor::visit(ReturnSttmt& node) {
     if (node.Throws) {
         llvm::Value* erru = emitAggregateAddress(node.ReturnValue.get(), node.ReturnValue->ResolvedType);
         emitFailure(Builder->CreateLoad(getOrCreateRecordType(prelude::ErrorTypeName), erru, "erru"),
-                    Builder->getInt32(node.LineNum));
+                    sourceLocation(node.LineNum));
     } else if (isAggregate(CurrentReturnType)) {
         emitAggregateStore(CurrentReturnSlot, CurrentReturnType, node.ReturnValue.get());
         if (CurrentCanFail) {

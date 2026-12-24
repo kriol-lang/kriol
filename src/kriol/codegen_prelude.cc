@@ -46,7 +46,7 @@ static llvm::Function* getOrDeclareRuntimeExit(llvm::Module& Mod, llvm::LLVMCont
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i64Ty  = llvm::Type::getInt64Ty(Context);
     auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i32Ty, i32Ty}, false);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i64Ty, i32Ty, llvm::PointerType::getUnqual(Context)}, false);
     auto* fn = llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_exit", Mod);
     fn->addFnAttr(llvm::Attribute::NoReturn);
     return fn;
@@ -57,7 +57,8 @@ static llvm::Function* getOrDeclareRuntimeAssert(llvm::Module& Mod, llvm::LLVMCo
     if (auto* fn = Mod.getFunction("__kriol_assert")) return fn;
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i32Ty  = llvm::Type::getInt32Ty(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i32Ty, i32Ty}, false);
+    auto* ptrTy  = llvm::PointerType::getUnqual(Context);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i32Ty, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_assert", Mod);
 }
 
@@ -67,7 +68,7 @@ static llvm::Function* getOrDeclareRuntimeAssertMessage(llvm::Module& Mod, llvm:
     auto* voidTy = llvm::Type::getVoidTy(Context);
     auto* i32Ty  = llvm::Type::getInt32Ty(Context);
     auto* ptrTy  = llvm::PointerType::getUnqual(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {i32Ty, i32Ty, ptrTy}, false);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {i32Ty, ptrTy, ptrTy}, false);
     return llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_assert_message", Mod);
 }
 
@@ -112,9 +113,8 @@ llvm::Function* CodeGenVisitor::getOrDeclareFailAt()
 {
     if (auto* fn = Mod->getFunction("__kriol_fail_at")) return fn;
     auto* voidTy = llvm::Type::getVoidTy(Context);
-    auto* i32Ty  = llvm::Type::getInt32Ty(Context);
     auto* ptrTy  = llvm::PointerType::getUnqual(Context);
-    auto* ftype  = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty}, false);
+    auto* ftype  = llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false);
     auto* fn = llvm::Function::Create(ftype, llvm::Function::ExternalLinkage, "__kriol_fail_at", *Mod);
     fn->addFnAttr(llvm::Attribute::NoReturn);
     return fn;
@@ -199,7 +199,7 @@ bool CodeGenVisitor::emitPreludeCall(ast::FunCallExpr& node, const std::string& 
             Builder->CreateCall(getOrDeclareRuntimeExit(*Mod, Context), {
                 code,
                 llvm::ConstantInt::get(i32Ty, isSigned ? 1 : 0),
-                llvm::ConstantInt::get(i32Ty, node.LineNum)
+                sourceLocation(node.LineNum)
             });
             Builder->CreateUnreachable();
             // Statements after sai() are unreachable; emit them into a fresh
@@ -219,28 +219,27 @@ bool CodeGenVisitor::emitPreludeCall(ast::FunCallExpr& node, const std::string& 
                     cond = Builder->CreateZExt(b, i32Ty, "konfirma_cond");
                 }
             }
-            llvm::Value* line = llvm::ConstantInt::get(i32Ty, node.LineNum);
+            llvm::Value* location = sourceLocation(node.LineNum);
             if (node.Args && node.Args->Args.size() > 1 && node.Args->Args[1]) {
                 node.Args->Args[1]->accept(*this);
                 if (LastValue) {
-                    Builder->CreateCall(getOrDeclareRuntimeAssertMessage(*Mod, Context), {cond, line, LastValue});
+                    Builder->CreateCall(getOrDeclareRuntimeAssertMessage(*Mod, Context), {cond, location, LastValue});
                     LastValue = nullptr;
                     return true;
                 }
             }
-            Builder->CreateCall(getOrDeclareRuntimeAssert(*Mod, Context), {cond, line});
+            Builder->CreateCall(getOrDeclareRuntimeAssert(*Mod, Context), {cond, location});
             LastValue = nullptr;
             return true;
         }
 
         case prelude::Builtin::Paniku: {
-            auto* i32Ty = llvm::Type::getInt32Ty(Context);
             node.Args->Args[0]->accept(*this);
             llvm::Value* message = LastValue;
             if (!message)
                 throw std::runtime_error("erro interno: falhou a geração da mensagem de paniku");
-            llvm::Value* line = llvm::ConstantInt::get(i32Ty, node.LineNum);
-            Builder->CreateCall(getOrDeclareFailAt(), {Builder->CreateGlobalString("paniku"), message, line});
+            Builder->CreateCall(getOrDeclareFailAt(),
+                                {Builder->CreateGlobalString("paniku"), message, sourceLocation(node.LineNum)});
             Builder->CreateUnreachable();
             // Like sai(): later statements go into a fresh dead block.
             startDeadBlock();

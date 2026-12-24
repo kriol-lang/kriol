@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 #include <llvm/Support/ManagedStatic.h>
 
@@ -31,8 +32,8 @@ extern FILE *yyin;
 
 extern int yyparse(kriol::ast::BlockSttmt** Program);
 extern int yylex_destroy(void);
-extern int yylineno;
 extern void kriol_scanner_reset_state(void);
+extern void kriol_parser_reset_state(void);
 extern void yyrestart(FILE* input_file);
 struct yy_buffer_state;
 typedef yy_buffer_state *YY_BUFFER_STATE;
@@ -148,14 +149,6 @@ static FILE* OpenFileForRead(const std::string& filename)
 #endif
 }
 
-void cli::SetSourceFile(const std::string& filename) {
-    g_source_file = filename;
-}
-
-const std::string& cli::GetSourceFile() {
-    return g_source_file;
-}
-
 void cli::ReportParseError(int line, const std::string& message) {
     g_parse_errors.push_back(DiagnosticPrefix(g_source_file, line, "erro") + message);
 }
@@ -259,17 +252,25 @@ void cli::Compiler::ParseArgs(int argc, const char* const* argv)
     Args.ignoreExtension = Parser->get<bool>("--ignore-extension");
 }
 
-ast::BlockSttmt* cli::KriolLangParserWrapper::ParseCode(
+cli::ParsedSource cli::KriolLangParserWrapper::ParseCode(
     const std::string& input,
-    CompileInputKind inputKind
+    CompileInputKind inputKind,
+    const std::string& sourceName
 )
 {
+    // The scanner and the parser keep their state in globals: a previous parse
+    // must leave neither its position nor its errors behind.
+    kriol_scanner_reset_state();
+    kriol_parser_reset_state();
+    g_source_file = sourceName;
+    g_parse_errors.clear();
+
     ast::BlockSttmt* program = nullptr;
     if (inputKind == CompileInputKind::File)
         ParseFile(input, &program);
     else
         ParseText(input, &program);
-    return program;
+    return {std::unique_ptr<ast::BlockSttmt>(program), std::exchange(g_parse_errors, {})};
 }
 
 void cli::Compiler::SaveCodeToFile(const std::string& code, const std::string& filename)
@@ -314,13 +315,9 @@ void cli::KriolLangParserWrapper::ParseFile(
         rewind(file);
 
     // A previous parse may have stopped before the end of its input (an aborted
-    // parse or an exception), leaving buffered input and start conditions behind.
+    // parse or an exception), leaving buffered input behind.
     yyin = file;
     yyrestart(file);
-    kriol_scanner_reset_state();
-    cli::SetSourceFile(filename);
-    g_parse_errors.clear();
-    yylineno = 1;
     try {
         yyparse(program);
     } catch (...) {
@@ -335,13 +332,10 @@ void cli::KriolLangParserWrapper::ParseText(
     ast::BlockSttmt** program
 )
 {
-    kriol_scanner_reset_state();
     YY_BUFFER_STATE buffer = yy_scan_string(text.c_str());
     if (!buffer)
         cli::PrintErr("não foi possível ler o código indicado", 1);
 
-    g_parse_errors.clear();
-    yylineno = 1;
     try {
         yyparse(program);
     } catch (...) {
@@ -372,20 +366,14 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
     std::string sourceName = options.sourceName.empty()
         ? (options.inputKind == CompileInputKind::File ? options.input : "<memory>")
         : options.sourceName;
-    cli::SetSourceFile(sourceName);
 
-    ast::BlockSttmt *ProgramAST = KriolLangParserWrapper::ParseCode(
-        options.input,
-        options.inputKind
-    );
-    std::unique_ptr<ast::BlockSttmt> ProgramNode(ProgramAST);
-
-    if (!g_parse_errors.empty())
+    ParsedSource source = KriolLangParserWrapper::ParseCode(options.input, options.inputKind, sourceName);
+    if (!source.errors.empty())
     {
-        result.diagnostics = std::move(g_parse_errors);
-        g_parse_errors.clear();
+        result.diagnostics = std::move(source.errors);
         return result;
     }
+    const std::unique_ptr<ast::BlockSttmt> ProgramNode = std::move(source.program);
 
     if (ProgramNode)
     {

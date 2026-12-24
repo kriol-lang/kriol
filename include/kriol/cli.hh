@@ -32,10 +32,8 @@ namespace kriol::cli
     void PrintErr(std::string message);
     void PrintErr(std::string message, int exitNum);
 
-    void SetSourceFile(const std::string& filename);
-    const std::string& GetSourceFile();
-
-    // Compile() returns the recorded errors as diagnostics after parsing.
+    // For the scanner and the parser: records an error of the source being
+    // parsed, which ParseCode() returns.
     void ReportParseError(int line, const std::string& message);
     bool HasParseErrors();
 
@@ -70,15 +68,23 @@ namespace kriol::cli
 
     CompileResult Compile(const CompileOptions& options);
 
+    struct ParsedSource
+    {
+        std::unique_ptr<ast::BlockSttmt> program;
+        std::vector<std::string> errors;
+    };
+
     class KriolLangParserWrapper
     {
         static void ParseFile(const std::string& filename, ast::BlockSttmt** program);
         static void ParseText(const std::string& text, ast::BlockSttmt** program);
 
     public:
-        static ast::BlockSttmt* ParseCode(
+        // `sourceName` is how the errors name the source.
+        static ParsedSource ParseCode(
             const std::string& input,
-            CompileInputKind inputKind
+            CompileInputKind inputKind,
+            const std::string& sourceName
         );
     };
 

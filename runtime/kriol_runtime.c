@@ -145,19 +145,26 @@ static void __kriol_write_format(FILE* stream, const char* fmt, ...) {
         __kriol_write(stream, buf, (size_t)len < sizeof buf ? (size_t)len : sizeof buf - 1);
 }
 
-/* The program's source file, named in its error messages. The compiler defines
-   it in every program; this default only serves code linked without it, such
-   as the runtime tests. */
+/* The program's main source file, named in the errors that have no location. The
+   compiler defines it in every program; this default only serves code linked
+   without it, such as the runtime tests. */
 __attribute__((weak)) const char* __kriol_source_name = "kriol";
+
+/* A place in the source. The compiler emits a constant for each one, laid out as
+   in CodeGenVisitor::sourceLocation. */
+typedef struct {
+    const char* File;
+    int32_t Line;
+} KriolLocation;
 
 /* Stops the program with "file:line: category: message", the format of the
    compiler's own messages; the line is left out when it is 0. */
-_Noreturn static void __kriol_stop(int line, const char* category, const char* message) {
+_Noreturn static void __kriol_stop(const char* file, int32_t line, const char* category, const char* message) {
     __kriol_flush(stdout);
-    __kriol_write_text(stderr, __kriol_source_name);
+    __kriol_write_text(stderr, file ? file : __kriol_source_name);
     if (line > 0) {
         char number[16];
-        snprintf(number, sizeof number, ":%d", line);
+        snprintf(number, sizeof number, ":%d", (int)line);
         __kriol_write_text(stderr, number);
     }
     __kriol_write_text(stderr, ": ");
@@ -172,11 +179,11 @@ _Noreturn static void __kriol_stop(int line, const char* category, const char* m
 #define KRIOL_UNHANDLED_ERROR "erro não tratado"
 
 _Noreturn void __kriol_panic(const char* message) {
-    __kriol_stop(0, KRIOL_RUNTIME_ERROR, message);
+    __kriol_stop(__kriol_source_name, 0, KRIOL_RUNTIME_ERROR, message);
 }
 
-_Noreturn void __kriol_panic_at(const char* message, int line) {
-    __kriol_stop(line, KRIOL_RUNTIME_ERROR, message);
+_Noreturn void __kriol_panic_at(const char* message, const KriolLocation* at) {
+    __kriol_stop(at->File, at->Line, KRIOL_RUNTIME_ERROR, message);
 }
 
 #if !KRIOL_RUNTIME_NO_GC
@@ -277,8 +284,9 @@ struct KriolSpiaFrame {
     KriolSpiaFrame* Previous;
     char* Message;
     char* Kind;
+    char* File;
     int32_t Line;
-    int32_t CallLine;
+    const KriolLocation* Call;
 };
 
 _Static_assert(sizeof(KriolSpiaFrame) <= KR_SPIA_FRAME_BYTES,
@@ -297,8 +305,9 @@ KriolSpiaFrame* __kriol_spia_push(void* storage) {
     frame->Previous = __kriol_spia_top;
     frame->Message = NULL;
     frame->Kind = NULL;
+    frame->File = NULL;
     frame->Line = 0;
-    frame->CallLine = 0;
+    frame->Call = NULL;
     __kriol_spia_top = frame;
     return frame;
 }
@@ -308,6 +317,7 @@ void __kriol_spia_pop(void) {
     __kriol_spia_top = frame->Previous;
     free(frame->Message);
     free(frame->Kind);
+    free(frame->File);
 }
 
 int __kriol_spia_active(void) {
@@ -334,12 +344,16 @@ const char* __kriol_spia_kind(void) {
     return __kriol_spia_top->Kind ? __kriol_spia_top->Kind : "";
 }
 
+const char* __kriol_spia_file(void) {
+    return __kriol_spia_top->File ? __kriol_spia_top->File : "";
+}
+
 int32_t __kriol_spia_line(void) {
     return __kriol_spia_top->Line;
 }
 
-int32_t __kriol_spia_call_line(void) {
-    return __kriol_spia_top->CallLine;
+const KriolLocation* __kriol_spia_call(void) {
+    return __kriol_spia_top->Call;
 }
 
 static char* __kriol_spia_copy(const char* text) {
@@ -352,38 +366,44 @@ static char* __kriol_spia_copy(const char* text) {
 
 /* Copied: callers build them in stack frames that the jump discards, or in GC
    text that only the discarded frames still reference. */
-_Noreturn void __kriol_spia_throw(const char* kind, const char* message, int32_t line, int32_t call_line) {
+_Noreturn void __kriol_spia_throw(const char* kind, const char* message, const char* origin_file,
+                                  int32_t origin_line, const KriolLocation* call) {
     KriolSpiaFrame* frame = __kriol_spia_top;
     char* message_copy = __kriol_spia_copy(message ? message : "");
     char* kind_copy = __kriol_spia_copy(kind ? kind : "lansa");
+    char* file_copy = __kriol_spia_copy(origin_file ? origin_file : "");
     free(frame->Message);
     free(frame->Kind);
+    free(frame->File);
     frame->Message = message_copy;
     frame->Kind = kind_copy;
-    frame->Line = line;
-    frame->CallLine = call_line;
+    frame->File = file_copy;
+    frame->Line = origin_line;
+    frame->Call = call;
     longjmp(frame->Jump, 1);
 }
 
-_Noreturn void __kriol_fail_at(const char* kind, const char* message, int32_t line) {
+_Noreturn void __kriol_fail_at(const char* kind, const char* message, const KriolLocation* at) {
     if (__kriol_spia_active())
-        __kriol_spia_throw(kind, message, line, line);
-    __kriol_stop(line, KRIOL_RUNTIME_ERROR, message);
+        __kriol_spia_throw(kind, message, at->File, at->Line, at);
+    __kriol_stop(at->File, at->Line, KRIOL_RUNTIME_ERROR, message);
 }
 
-_Noreturn void __kriol_report_escaped(const char* message, const char* kind, int32_t origin_line, int32_t call_line) {
+_Noreturn void __kriol_report_escaped(const char* message, const char* kind, const char* origin_file,
+                                      int32_t origin_line, const KriolLocation* call) {
     if (!kind)
         kind = "lansa";
     if (strcmp(kind, "divizon") == 0 || strcmp(kind, "indisi") == 0 ||
         strcmp(kind, "konfirma") == 0 || strcmp(kind, "paniku") == 0)
-        __kriol_stop(origin_line, KRIOL_RUNTIME_ERROR, message);
-    __kriol_stop(call_line, KRIOL_UNHANDLED_ERROR, message);
+        __kriol_stop(origin_file, origin_line, KRIOL_RUNTIME_ERROR, message);
+    __kriol_stop(call->File, call->Line, KRIOL_UNHANDLED_ERROR, message);
 }
 
-_Noreturn void __kriol_raise(const char* message, const char* kind, int32_t origin_line, int32_t call_line) {
+_Noreturn void __kriol_raise(const char* message, const char* kind, const char* origin_file,
+                             int32_t origin_line, const KriolLocation* call) {
     if (__kriol_spia_active())
-        __kriol_spia_throw(kind, message, origin_line, call_line);
-    __kriol_report_escaped(message, kind, origin_line, call_line);
+        __kriol_spia_throw(kind, message, origin_file, origin_line, call);
+    __kriol_report_escaped(message, kind, origin_file, origin_line, call);
 }
 
 #ifdef _WIN32
@@ -772,44 +792,44 @@ int __kriol_convert_bool(const char* text, int32_t* out, const char** error) {
     return 0;
 }
 
-void __kriol_assert_message(int cond, int line, const char* message) {
+void __kriol_assert_message(int cond, const KriolLocation* at, const char* message) {
     if (!cond)
-        __kriol_fail_at("konfirma", message && message[0] != '\0' ? message : "a condição de konfirma é falsa", line);
+        __kriol_fail_at("konfirma", message && message[0] != '\0' ? message : "a condição de konfirma é falsa", at);
 }
 
-void __kriol_assert(int cond, int line) {
-    __kriol_assert_message(cond, line, NULL);
+void __kriol_assert(int cond, const KriolLocation* at) {
+    __kriol_assert_message(cond, at, NULL);
 }
 
-void __kriol_check_bounds(int64_t index, int64_t size, int line) {
+void __kriol_check_bounds(int64_t index, int64_t size, const KriolLocation* at) {
     if (index < 0 || index >= size) {
         char message[96];
         snprintf(message, sizeof message, "o índice %lld está fora do array, que vai de 0 a %lld",
                  (long long)index, (long long)size - 1);
-        __kriol_fail_at("indisi", message, line);
+        __kriol_fail_at("indisi", message, at);
     }
 }
 
-void __kriol_check_fdiv(double divisor, int32_t line) {
+void __kriol_check_fdiv(double divisor, const KriolLocation* at) {
     if (divisor == 0.0)
-        __kriol_fail_at("divizon", "divisão por zero", line);
+        __kriol_fail_at("divizon", "divisão por zero", at);
 }
 
-void __kriol_check_div(int64_t lhs, int64_t rhs, int32_t signed_bits, int32_t line) {
+void __kriol_check_div(int64_t lhs, int64_t rhs, int32_t signed_bits, const KriolLocation* at) {
     if (rhs == 0)
-        __kriol_fail_at("divizon", "divisão por zero", line);
+        __kriol_fail_at("divizon", "divisão por zero", at);
 
     if (signed_bits > 0 && rhs == -1) {
         int64_t min = signed_bits >= 64
             ? INT64_MIN
             : -((int64_t)1 << (signed_bits - 1));
         if (lhs == min)
-            __kriol_fail_at("divizon", "o resultado da divisão não cabe no tipo do número inteiro", line);
+            __kriol_fail_at("divizon", "o resultado da divisão não cabe no tipo do número inteiro", at);
     }
 }
 
 /* The system keeps only the low 8 bits of the status, so 256 would exit with 0. */
-_Noreturn void __kriol_exit(int64_t code, int32_t is_signed, int32_t line) {
+_Noreturn void __kriol_exit(int64_t code, int32_t is_signed, const KriolLocation* at) {
     if (is_signed ? code < 0 || code > 255 : (uint64_t)code > 255) {
         char message[128];
         if (is_signed)
@@ -818,7 +838,7 @@ _Noreturn void __kriol_exit(int64_t code, int32_t is_signed, int32_t line) {
         else
             snprintf(message, sizeof message, "o código de saída de 'sai' tem de estar entre 0 e 255, mas é %llu",
                      (unsigned long long)(uint64_t)code);
-        __kriol_panic_at(message, line);
+        __kriol_panic_at(message, at);
     }
     exit((int)code);
 }

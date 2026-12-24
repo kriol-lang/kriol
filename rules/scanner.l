@@ -205,6 +205,7 @@ void kriol_scanner_reset_state(void)
 {
     g_fstr_braces.clear();
     yy_start_stack_ptr = 0;
+    yylineno = 1;
     BEGIN(INITIAL);
 }
 

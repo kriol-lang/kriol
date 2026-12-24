@@ -50,7 +50,7 @@ namespace ast {
         struct SpiaFrame {
             llvm::BasicBlock* CatchBB;   // oops, or the escape block when there is none
             llvm::AllocaInst* ErrSlot;   // Erru
-            llvm::AllocaInst* LineSlot;  // i32 line an escaping error is reported at
+            llvm::AllocaInst* CallSlot;  // the source location an escaping error is reported at
             ast::BlockSttmt* Sempri;     // may be null
             llvm::AllocaInst* RuntimeSlot = nullptr; // i1: the escape block was entered by a runtime error
             bool InOops = false;
@@ -107,6 +107,16 @@ namespace ast {
             Type                   TargetType;
         };
         std::vector<DeferredGlobalInit> DeferredGlobalInits;
+
+        // The file of the code being emitted, for its runtime errors.
+        std::string CurrentSourceFile;
+        std::unordered_map<std::string, llvm::Constant*> SourceFileTexts;
+        // "file:line" -> the constant that holds it, shared by the checks of one line.
+        std::unordered_map<std::string, llvm::Constant*> SourceLocations;
+
+        llvm::Constant*      sourceFileText(const std::string& file);
+        // A pointer to the constant { file, line } the runtime reports an error at.
+        llvm::Constant*      sourceLocation(int lineNum);
 
         llvm::Type*          mapType(const Type& kriolType);
         llvm::StructType*    getOrCreateRecordType(const std::string& name);
@@ -179,18 +189,18 @@ namespace ast {
                                         const char* kind, int lineNum);
         llvm::Value* erruField(llvm::Value* erru, const char* field);
         llvm::Value* erruDefaultField(const std::string& name, int lineNum, llvm::Value* fallback);
-        llvm::Value* makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* line);
+        llvm::Value* makeErru(llvm::Value* message, llvm::Value* kind, llvm::Value* file, llvm::Value* line);
         // Reports `erru` as unhandled, or throws it to an active spia, and ends the block.
-        // `callLine` is an i32, the line the error is reported at.
-        void emitRaise(llvm::Value* erru, llvm::Value* callLine);
+        // `call` is the sourceLocation the error is reported at.
+        void emitRaise(llvm::Value* erru, llvm::Value* call);
 
         // Sends the given Erru to the innermost enclosing oops, running the
         // sempri of each oops it leaves; without one, returns it to the caller
         // of a fallible function or raises it. Ends the current block.
-        void emitFailure(llvm::Value* erruValue, llvm::Value* callLine);
+        void emitFailure(llvm::Value* erruValue, llvm::Value* call);
         // A true i1 `cameThroughRuntime` raises the error instead of returning it.
-        void emitFailureToSpia(llvm::Value* erruValue, llvm::Value* callLine, llvm::Value* cameThroughRuntime = nullptr);
-        void emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* callLine, llvm::Value* cameThroughRuntime);
+        void emitFailureToSpia(llvm::Value* erruValue, llvm::Value* call, llvm::Value* cameThroughRuntime = nullptr);
+        void emitSempriThenFail(const SpiaFrame& frame, llvm::Value* erruValue, llvm::Value* call, llvm::Value* cameThroughRuntime);
         void emitSempri(const SpiaFrame& frame);
         // Emits the sempri with the enclosing spia blocks hidden, at compile time and at run time.
         void emitSempriCopy(ast::BlockSttmt& sempri);

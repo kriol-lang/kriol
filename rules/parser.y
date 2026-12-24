@@ -530,6 +530,13 @@ static bool kriol_error_follows_tenta() {
     return kriol_tokens_since_tenta == 1 || kriol_tokens_since_tenta == 2;
 }
 
+void kriol_parser_reset_state(void) {
+    kriol_previous_token_line = 0;
+    kriol_token_line = 0;
+    kriol_tokens_since_tenta = -1;
+    yylloc = {1, 1, 1, 1};
+}
+
 #undef yylex
 static int kriol_lex() {
     const int token = yylex();
