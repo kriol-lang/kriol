@@ -3,6 +3,7 @@
 
 #include "ast.hh"
 #include "prelude.hh"
+#include "source_module.hh"
 
 #include <string>
 #include <memory>
@@ -75,7 +76,7 @@ namespace ast {
         // Scope stack: variable name -> AllocaInst*
         std::vector<std::unordered_map<std::string, llvm::AllocaInst*>> Scopes;
 
-        // Module-scope globals: variable name -> GlobalVariable*
+        // Module-scope globals: full name -> GlobalVariable*
         std::unordered_map<std::string, llvm::GlobalVariable*> GlobalVars;
 
         struct FuncSig {
@@ -105,9 +106,11 @@ namespace ast {
             // non-owning; AST outlives codegen
             kriol::ast::Expr*      InitExpr;
             Type                   TargetType;
+            std::string            SourceFile;
         };
         std::vector<DeferredGlobalInit> DeferredGlobalInits;
 
+        const SourceModule* CurrentModule = nullptr;
         // The file of the code being emitted, for its runtime errors.
         std::string CurrentSourceFile;
         std::unordered_map<std::string, llvm::Constant*> SourceFileTexts;
@@ -125,7 +128,7 @@ namespace ast {
                                                llvm::Type* ty);
         llvm::AllocaInst*    lookupVar(const std::string& name);
         llvm::GlobalVariable* lookupGlobal(const std::string& name);
-        llvm::Value*         getVariableStorage(const std::string& name);
+        LValue               resolveVariable(const ast::IdentExpr& ident);
         llvm::Value*         createArrayElementPtr(llvm::Value* storage,
                                llvm::Type* arrayTy,
                                llvm::Value* index);
@@ -232,7 +235,9 @@ namespace ast {
         // Forward-declare a user function in the LLVM module (type + name, no body).
         // Called in the program-root pre-pass so mutual/forward calls resolve.
         void forwardDeclareFunc(ast::FuncDeclSttmt& node);
-        void registerRecord(ast::MoldaDeclSttmt& node);
+        void registerRecord(const std::string& fullName, ast::MoldaDeclSttmt& node);
+        void emitModule(const SourceModule& module);
+        void emitDeferredGlobalInits();
 
         // Central scalar coercion table: convert v to targetTy.
         // Supported pairs: int->num (SIToFP), bool->int (ZExt),
@@ -266,6 +271,9 @@ namespace ast {
         CodegenTarget CurrentTarget = CodegenTarget::Native;
 
         explicit CodeGenVisitor(const std::string& moduleName);
+
+        /// Emits every file of a program that passed the semantic checks.
+        void emitProgram(const SourceModules& modules);
 
         /// Serialise the module as LLVM IR text.
         std::string emitIR();

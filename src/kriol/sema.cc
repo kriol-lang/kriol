@@ -150,7 +150,8 @@ bool SemanticAnalyzer::isPrintableType(const Type& type, bool allowArray) {
 void SemanticAnalyzer::registerFuncSignature(FuncDeclSttmt& node) {
     if (!checkDeclaredNameValid(node.Name, "função", node.LineNum)) return;
 
-    if (FunctionTable.count(node.Name)) {
+    const std::string fullName = CurrentModule->fullName(node.Name);
+    if (FunctionTable.count(fullName)) {
         addError(errLoc(node.LineNum) + "a função '" + node.Name + "' já foi declarada; cada função tem de ter um nome diferente");
         return;
     }
@@ -163,12 +164,12 @@ void SemanticAnalyzer::registerFuncSignature(FuncDeclSttmt& node) {
     }
 
     FuncInfo info;
-    info.retType = node.Type;
     info.canFail = node.CanFail();
     if (node.CanFail() && node.ErrorTypeName != erruName)
         addError(errLoc(node.LineNum) + "o tipo de erro '" + node.ErrorTypeName + "' da função '" + node.Name
                  + "' não existe; depois de ':' só pode vir '" + erruName + "'");
-    validateTypeKnown(node.Type, node.LineNum, "tipo de retorno da função '" + node.Name + "'");
+    resolveType(node.Type, node.LineNum, "tipo de retorno da função '" + node.Name + "'");
+    info.retType = node.Type;
     if (hasEmptyDimension(node.Type))
         addError(errLoc(node.LineNum) + "o array devolvido pela função '" + node.Name
                  + "' tem de ter um tamanho maior do que zero");
@@ -179,10 +180,10 @@ void SemanticAnalyzer::registerFuncSignature(FuncDeclSttmt& node) {
     if (node.Args)
         for (auto& arg : node.Args->Args) {
             if (!arg) continue;
-            validateTypeKnown(arg->Type, arg->LineNum, "parâmetro '" + arg->Name + "'");
+            resolveType(arg->Type, arg->LineNum, "parâmetro '" + arg->Name + "'");
             info.paramTypes.push_back(arg->Type);
         }
-    FunctionTable[node.Name] = std::move(info);
+    FunctionTable[fullName] = std::move(info);
 }
 
 void SemanticAnalyzer::registerRecord(MoldaDeclSttmt& node, bool builtin) {
@@ -196,12 +197,13 @@ void SemanticAnalyzer::registerRecord(MoldaDeclSttmt& node, bool builtin) {
         return;
     }
 
-    if (RecordTable.count(node.Name)) {
+    const std::string fullName = builtin ? node.Name : CurrentModule->fullName(node.Name);
+    if (RecordTable.count(fullName)) {
         addError(errLoc(node.LineNum) + "o molde '" + node.Name + "' já foi declarado");
         return;
     }
 
-    if (FunctionTable.count(node.Name))
+    if (FunctionTable.count(fullName))
         addError(errLoc(node.LineNum) + "o molde '" + node.Name + "' tem o mesmo nome que uma função");
 
     if (node.Fields.empty())
@@ -224,13 +226,13 @@ void SemanticAnalyzer::registerRecord(MoldaDeclSttmt& node, bool builtin) {
         Type innermostType = field->Type;
         while (innermostType.isArray())
             innermostType = innermostType.elementType();
-        if (innermostType.isNamed() && innermostType.name() == node.Name) {
+        if (innermostType.isNamed() && CurrentModule->fullName(innermostType.name()) == fullName) {
             addError(errLoc(field->LineNum) + "o molde '" + node.Name
                      + "' não pode ter um campo do seu próprio tipo ('" + field->Name + "')");
             continue;
         }
 
-        if (!validateTypeKnown(field->Type, field->LineNum, "campo '" + field->Name + "'"))
+        if (!resolveType(field->Type, field->LineNum, "campo '" + field->Name + "'"))
             continue;
         info.fieldIndex[field->Name] = info.fields.size();
         info.fields.push_back(field.get());
@@ -245,17 +247,28 @@ void SemanticAnalyzer::registerRecord(MoldaDeclSttmt& node, bool builtin) {
         info.storageBytes += bytes;
     }
 
-    RecordTable[node.Name] = std::move(info);
+    RecordTable[fullName] = std::move(info);
 }
 
-bool SemanticAnalyzer::validateTypeKnown(const Type& type,
-                                         int lineNum,
-                                         const std::string& context) {
+std::optional<std::string> SemanticAnalyzer::resolveRecordName(const std::string& name) const {
+    if (RecordTable.count(name)) return name;
+    const std::string fullName = CurrentModule->fullName(name);
+    return RecordTable.count(fullName) ? std::optional(fullName) : std::nullopt;
+}
+
+bool SemanticAnalyzer::resolveType(Type& type, int lineNum, const std::string& context) {
     if (!type.valid()) return false;
-    if (type.isArray())
-        return validateTypeKnown(type.elementType(), lineNum, context);
+    if (type.isArray()) {
+        Type element = type.elementType();
+        const bool known = resolveType(element, lineNum, context);
+        type = Type::FixedArray(std::move(element), type.arraySize());
+        return known;
+    }
     if (!type.isNamed()) return true;
-    if (RecordTable.count(type.name())) return true;
+    if (const auto name = resolveRecordName(type.name())) {
+        type = Type::Named(*name);
+        return true;
+    }
 
     addError(errLoc(lineNum) + "o tipo '" + type.str() + "' não existe (" + context
              + "); os tipos novos declaram-se com 'molda'");
@@ -386,8 +399,17 @@ bool SemanticAnalyzer::visitArrayValue(ast::Expr* value, const Type& expected, i
     return true;
 }
 
-void SemanticAnalyzer::Check(BlockSttmt* program) {
+void SemanticAnalyzer::Check(const SourceModules& modules) {
+    registerRecord(*ErrorTypeDecl, true);
+    for (const auto& module : modules)
+        checkModule(module);
+}
+
+void SemanticAnalyzer::checkModule(const SourceModule& module) {
+    BlockSttmt* program = module.Program.get();
     if (!program) return;
+    CurrentModule = &module;
+    InitOrder = {};
 
     // Only declarations may appear at the program root.
     for (auto& s : program->SttmtList) {
@@ -402,7 +424,6 @@ void SemanticAnalyzer::Check(BlockSttmt* program) {
                  + "fora das funções só se podem declarar variáveis, funções e moldes; coloca esta instrução dentro de uma função, por exemplo em 'inisiu'");
     }
 
-    registerRecord(*ErrorTypeDecl, true);
     for (auto& s : program->SttmtList) {
         if (auto* rec = dynamic_cast<MoldaDeclSttmt*>(s.get()))
             registerRecord(*rec);
@@ -415,7 +436,7 @@ void SemanticAnalyzer::Check(BlockSttmt* program) {
             registerFuncSignature(*fn);
     }
 
-    if (!FunctionTable.count("inisiu"))
+    if (module.isMain() && !FunctionTable.count("inisiu"))
         addError(errLoc(0) + "falta a função 'inisiu', por onde o programa começa; acrescenta 'fn inisiu() { ... }'");
 
     // Second pass: full semantic walk.
@@ -484,7 +505,7 @@ void SemanticAnalyzer::visit(VarDeclSttmt& node) {
         canDeclare = false;
     }
 
-    if (!validateTypeKnown(node.Type, node.LineNum, kind + " '" + node.Name + "'"))
+    if (!resolveType(node.Type, node.LineNum, kind + " '" + node.Name + "'"))
         canDeclare = false;
 
     if (canDeclare && FunctionDepth > 0) {
@@ -563,7 +584,7 @@ void SemanticAnalyzer::visit(FuncDeclSttmt& node) {
 
     // If the signature wasn't pre-registered (function inside a block), register it now.
     // Top-level functions are already in FunctionTable from the first pass.
-    if (!FunctionTable.count(node.Name)) {
+    if (!FunctionTable.count(CurrentModule->fullName(node.Name))) {
         // Top-level functions were handled in the pre-registration pass.
         if (SymbolScopes.size() > 1)
             registerFuncSignature(node);
@@ -869,7 +890,8 @@ void SemanticAnalyzer::visit(FunCallExpr& node) {
             break;
     }
 
-    auto it = FunctionTable.find(callee->Name);
+    callee->FullName = CurrentModule->fullName(callee->Name);
+    auto it = FunctionTable.find(callee->FullName);
     if (it == FunctionTable.end()) {
         visitArgs(node);
         addError(errLoc(node.LineNum) + "a função '" + callee->Name + "' não foi declarada");
@@ -1054,14 +1076,13 @@ void SemanticAnalyzer::visit(ExprSttmt& node) {
 }
 
 void SemanticAnalyzer::visit(IdentExpr& node) {
-    auto t = lookupVar(node.Name);
+    auto t = resolveVariable(node, node.LineNum);
     if (!t) {
         addError(errLoc(node.LineNum) + "a variável '" + node.Name + "' não foi declarada; "
                  "declara-a antes de a usar, por exemplo 'int " + node.Name + " = 0;'");
         return;
     }
 
-    noteVarUse(node.Name, node.LineNum);
     node.ResolvedType = *t;
 }
 
@@ -1083,12 +1104,11 @@ void SemanticAnalyzer::visit(ArrayAccessExpr& node) {
     auto* baseIdent = unwrapIdentExpr(node.Base.get());
     Type arrayType = Type::Invalid();
     if (baseIdent) {
-        auto found = lookupVar(baseIdent->Name);
+        auto found = resolveVariable(*baseIdent, node.LineNum);
         if (!found) {
             addError(errLoc(node.LineNum) + "o array '" + baseIdent->Name + "' não foi declarado");
             return;
         }
-        noteVarUse(baseIdent->Name, node.LineNum);
         arrayType = *found;
         baseIdent->ResolvedType = arrayType;
     } else if (node.Base) {
@@ -1152,7 +1172,7 @@ void SemanticAnalyzer::visit(ArrayLiteralExpr& node) {
         return;
     }
 
-    validateTypeKnown(node.ExplicitElementType, node.LineNum, "tipo dos elementos da lista");
+    resolveType(node.ExplicitElementType, node.LineNum, "tipo dos elementos da lista");
     for (std::size_t i = 0; i < node.Elements.size(); ++i) {
         const Type& got = node.Elements[i]->ResolvedType;
         if (got.valid() && !canCoerceExprTo(node.Elements[i].get(), node.ExplicitElementType)) {
@@ -1170,15 +1190,16 @@ void SemanticAnalyzer::visit(ArrayRepeatExpr& node) {
 }
 
 void SemanticAnalyzer::visit(RecordLiteralExpr& node) {
-    auto recordIt = RecordTable.find(node.TypeName);
-    if (recordIt == RecordTable.end()) {
+    const auto fullName = resolveRecordName(node.TypeName);
+    if (!fullName) {
         addError(errLoc(node.LineNum) + "o molde '" + node.TypeName + "' não existe");
         return;
     }
+    node.TypeName = *fullName;
 
     rejectLargeTemporary(node, Type::Named(node.TypeName), node.LineNum);
 
-    const RecordInfo& info = recordIt->second;
+    const RecordInfo& info = RecordTable.at(node.TypeName);
     std::unordered_set<std::string> seen;
     std::vector<bool> initialized(info.fields.size(), false);
 
@@ -1232,13 +1253,12 @@ Type SemanticAnalyzer::resolveAssignableType(ast::Expr* expr, int lineNum) {
     if (!expr) return Type::Invalid();
 
     if (auto* ident = dynamic_cast<IdentExpr*>(expr)) {
-        auto t = lookupVar(ident->Name);
+        auto t = resolveVariable(*ident, lineNum);
         if (!t) {
             addError(errLoc(lineNum) + "a variável '" + ident->Name + "' não foi declarada; "
                      "declara-a antes de a usar, por exemplo 'int " + ident->Name + " = 0;'");
             return Type::Invalid();
         }
-        noteVarUse(ident->Name, lineNum);
         ident->ResolvedType = *t;
         expr->ResolvedType = *t;
         return *t;
@@ -1404,6 +1424,15 @@ void SemanticAnalyzer::noteVarUse(const std::string& name, int lineNum) {
     checkNotSelfInitialized(name, lineNum);
     if (FunctionDepth > 0 && isGlobalName(name))
         InitOrder.noteGlobalUse(CurrFuncName, name);
+}
+
+std::optional<Type> SemanticAnalyzer::resolveVariable(IdentExpr& ident, int lineNum) {
+    const auto type = lookupVar(ident.Name);
+    if (!type) return std::nullopt;
+    if (isGlobalName(ident.Name))
+        ident.FullName = CurrentModule->fullName(ident.Name);
+    noteVarUse(ident.Name, lineNum);
+    return type;
 }
 
 void SemanticAnalyzer::noteUserCall(const std::string& callee, int lineNum) {

@@ -948,14 +948,14 @@ void CodeGenVisitor::visit(VarDeclSttmt& node) {
             /*isConstant=*/false,
             llvm::GlobalValue::InternalLinkage,
             init,
-            llvmGlobalName(node.Name)
+            llvmGlobalName(CurrentModule->fullName(node.Name))
         );
 
-        GlobalVars[node.Name] = gv;
+        GlobalVars[CurrentModule->fullName(node.Name)] = gv;
 
         // Defer any initializer expression; emitted as stores at the top of inisiu
         if (node.Value)
-            DeferredGlobalInits.push_back({gv, node.Value.get(), node.Type});
+            DeferredGlobalInits.push_back({gv, node.Value.get(), node.Type, CurrentSourceFile});
 
         LastValue = nullptr;
         return;
@@ -1127,10 +1127,13 @@ void CodeGenVisitor::emitDivGuard(llvm::Value* lhs, llvm::Value* rhs,
     });
 }
 
-llvm::Value* CodeGenVisitor::getVariableStorage(const std::string& name) {
-    if (auto* alloca = lookupVar(name)) return alloca;
-    if (auto* gv = lookupGlobal(name)) return gv;
-    return nullptr;
+CodeGenVisitor::LValue CodeGenVisitor::resolveVariable(const IdentExpr& ident) {
+    if (!ident.FullName.empty()) {
+        auto* gv = lookupGlobal(ident.FullName);
+        return gv ? LValue{gv, gv->getValueType()} : LValue{};
+    }
+    auto* alloca = lookupVar(ident.Name);
+    return alloca ? LValue{alloca, alloca->getAllocatedType()} : LValue{};
 }
 
 llvm::Value* CodeGenVisitor::createArrayElementPtr(llvm::Value* storage,
@@ -1146,13 +1149,8 @@ CodeGenVisitor::LValue CodeGenVisitor::resolveLValue(ast::Expr* expr, bool allow
     if (auto* par = dynamic_cast<ParExpr*>(expr))
         return resolveLValue(par->Content.get(), allowTemporary);
 
-    if (auto* ident = dynamic_cast<IdentExpr*>(expr)) {
-        if (auto* alloca = lookupVar(ident->Name))
-            return {alloca, alloca->getAllocatedType()};
-        if (auto* gv = lookupGlobal(ident->Name))
-            return {gv, gv->getValueType()};
-        return {};
-    }
+    if (auto* ident = dynamic_cast<IdentExpr*>(expr))
+        return resolveVariable(*ident);
 
     if (auto* arr = dynamic_cast<ArrayAccessExpr*>(expr)) {
         LValue base = resolveLValue(arr->Base.get(), allowTemporary);
@@ -1275,17 +1273,17 @@ void CodeGenVisitor::emitRecordLiteral(llvm::Value* dest, RecordLiteralExpr& nod
     LastValue = nullptr;
 }
 
-void CodeGenVisitor::registerRecord(ast::MoldaDeclSttmt& node) {
-    if (Records.count(node.Name)) return;
+void CodeGenVisitor::registerRecord(const std::string& fullName, ast::MoldaDeclSttmt& node) {
+    if (Records.count(fullName)) return;
 
     RecordInfo info;
-    info.llvmType = llvm::StructType::create(Context, "molda." + node.Name);
+    info.llvmType = llvm::StructType::create(Context, "molda." + fullName);
     for (auto& field : node.Fields) {
         if (!field) continue;
         info.fieldIndex[field->Name] = info.fields.size();
         info.fields.push_back(field.get());
     }
-    Records[node.Name] = std::move(info);
+    Records[fullName] = std::move(info);
 }
 
 llvm::StructType* CodeGenVisitor::failableResultType(const Type& valueType) {
@@ -1528,7 +1526,7 @@ CodeGenVisitor::FuncSig CodeGenVisitor::makeFuncSig(const ast::FuncDeclSttmt& no
 }
 
 llvm::Function* CodeGenVisitor::declareFunction(const ast::FuncDeclSttmt& node) {
-    const std::string name = llvmFunctionName(node.Name);
+    const std::string name = llvmFunctionName(CurrentModule->fullName(node.Name));
     if (auto* fn = Mod->getFunction(name)) return fn;
 
     std::vector<llvm::Type*> paramTypes;
@@ -1543,40 +1541,69 @@ llvm::Function* CodeGenVisitor::declareFunction(const ast::FuncDeclSttmt& node) 
 }
 
 void CodeGenVisitor::forwardDeclareFunc(ast::FuncDeclSttmt& node) {
-    FunctionSigs[llvmFunctionName(node.Name)] = makeFuncSig(node);
+    FunctionSigs[llvmFunctionName(CurrentModule->fullName(node.Name))] = makeFuncSig(node);
     declareFunction(node);
 }
 
+void CodeGenVisitor::emitProgram(const SourceModules& modules) {
+    registerRecord(prelude::ErrorTypeName, *ErrorTypeDecl);
+    for (const auto& module : modules)
+        emitModule(module);
+}
+
+// Every file comes after those it imports, so what it uses from them exists by now.
+void CodeGenVisitor::emitModule(const SourceModule& module) {
+    if (!module.Program) return;
+    CurrentModule = &module;
+    CurrentSourceFile = module.SourceFile;
+    const auto& declarations = module.Program->SttmtList;
+
+    for (auto& s : declarations)
+        if (auto* rec = dynamic_cast<MoldaDeclSttmt*>(s.get()))
+            registerRecord(module.fullName(rec->Name), *rec);
+
+    // Forward-declare all user functions so that forward calls and mutual
+    // recursion resolve in codegen.
+    for (auto& s : declarations)
+        if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
+            forwardDeclareFunc(*fn);
+
+    // Visit all variable declarations before the functions, so deferred global
+    // initializers are complete before main is emitted.
+    for (auto& s : declarations)
+        if (auto* v = dynamic_cast<VarDeclSttmt*>(s.get()))
+            v->accept(*this);
+
+    for (auto& s : declarations)
+        if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
+            fn->accept(*this);
+}
+
 void CodeGenVisitor::visit(BlockSttmt& node) {
-    // At program root forward-declare all user functions
-    // so that forward calls and mutual recursion resolve in codegen.
-    if (!CurrentFunction) {
-        registerRecord(*ErrorTypeDecl);
-        for (auto& s : node.SttmtList)
-            if (auto* rec = dynamic_cast<MoldaDeclSttmt*>(s.get()))
-                registerRecord(*rec);
-
-        for (auto& s : node.SttmtList)
-            if (auto* fn = dynamic_cast<FuncDeclSttmt*>(s.get()))
-                forwardDeclareFunc(*fn);
-
-        // Also visit all top-level variable declarations first so deferred
-        // global initializers are complete before main is emitted.
-        for (auto& s : node.SttmtList)
-            if (auto* v = dynamic_cast<VarDeclSttmt*>(s.get()))
-                v->accept(*this);
-    }
-
     pushScope();
-    for (auto& s : node.SttmtList) {
-        if (!s) continue;
-        // At the program root only function bodies are emitted; molda and
-        // variable declarations were handled in the prepass above, and sema
-        // rejects any other top-level statement before codegen runs.
-        if (!CurrentFunction && !dynamic_cast<FuncDeclSttmt*>(s.get())) continue;
-        s->accept(*this);
-    }
+    for (auto& s : node.SttmtList)
+        if (s) s->accept(*this);
     popScope();
+}
+
+// At the top of main: the files in import order, and the globals of each one in
+// the order it declares them.
+void CodeGenVisitor::emitDeferredGlobalInits() {
+    const std::string mainSourceFile = CurrentSourceFile;
+    for (auto& di : DeferredGlobalInits) {
+        CurrentSourceFile = di.SourceFile;
+        if (isAggregate(di.TargetType)) {
+            emitAggregateStore(di.Var, di.TargetType, di.InitExpr);
+            continue;
+        }
+        di.InitExpr->accept(*this);
+        if (LastValue) {
+            LastValue = coerceToType(LastValue, di.InitExpr->ResolvedType, di.TargetType);
+            Builder->CreateStore(LastValue, di.Var);
+        }
+    }
+    CurrentSourceFile = mainSourceFile;
+    DeferredGlobalInits.clear();
 }
 
 void CodeGenVisitor::visit(FuncArgs& node) {
@@ -1621,7 +1648,7 @@ static llvm::Function* emitWasiMainWrapper(
 
 void CodeGenVisitor::visit(FuncDeclSttmt& node) {
     bool isMain = (node.Name == "inisiu");
-    std::string name = llvmFunctionName(node.Name);
+    std::string name = llvmFunctionName(CurrentModule->fullName(node.Name));
 
     FuncSig sig = makeFuncSig(node);
     FunctionSigs[name] = sig;
@@ -1663,21 +1690,8 @@ void CodeGenVisitor::visit(FuncDeclSttmt& node) {
         Builder->CreateCall(gcInit, {});
     }
 
-    // Emit deferred global initializers at the top of inisiu (main)
-    if (isMain && !DeferredGlobalInits.empty()) {
-        for (auto& di : DeferredGlobalInits) {
-            if (isAggregate(di.TargetType)) {
-                emitAggregateStore(di.Var, di.TargetType, di.InitExpr);
-                continue;
-            }
-            di.InitExpr->accept(*this);
-            if (LastValue) {
-                LastValue = coerceToType(LastValue, di.InitExpr->ResolvedType, di.TargetType);
-                Builder->CreateStore(LastValue, di.Var);
-            }
-        }
-        DeferredGlobalInits.clear();
-    }
+    if (isMain)
+        emitDeferredGlobalInits();
 
     if (node.Body) node.Body->accept(*this);
     popScope();
@@ -1847,12 +1861,12 @@ void CodeGenVisitor::visit(FuncCallArgs& node) {
 void CodeGenVisitor::visit(FunCallExpr& node) {
     auto* callee = unwrapIdentExpr(node.Callee.get());
     if (!callee) { LastValue = nullptr; return; }
-    if (emitPreludeCall(node, callee->Name)) {
+    if (callee->FullName.empty() && emitPreludeCall(node, callee->Name)) {
         emitUnhandledFailureCheck(node);
         return;
     }
 
-    const std::string name = llvmFunctionName(callee->Name);
+    const std::string name = llvmFunctionName(callee->FullName);
     auto* fn = Mod->getFunction(name);
     if (!fn) { LastValue = nullptr; return; }
     auto sigIt = FunctionSigs.find(name);
@@ -2007,21 +2021,11 @@ void CodeGenVisitor::visit(ExprSttmt& node) {
 }
 
 void CodeGenVisitor::visit(IdentExpr& node) {
-    if (isAggregate(node.ResolvedType)) {
-        LastValue = getVariableStorage(node.Name);
-        return;
-    }
-    auto* alloca = lookupVar(node.Name);
-    if (alloca) {
-        LastValue = Builder->CreateLoad(alloca->getAllocatedType(), alloca, node.Name);
-        return;
-    }
-    auto* gv = lookupGlobal(node.Name);
-    if (gv) {
-        LastValue = Builder->CreateLoad(gv->getValueType(), gv, node.Name);
-        return;
-    }
-    LastValue = nullptr;
+    const LValue variable = resolveVariable(node);
+    if (!variable.Ptr || isAggregate(node.ResolvedType))
+        LastValue = variable.Ptr;
+    else
+        LastValue = Builder->CreateLoad(variable.Type, variable.Ptr, node.Name);
 }
 
 void CodeGenVisitor::visit(ParExpr& node) {

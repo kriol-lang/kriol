@@ -268,6 +268,9 @@ namespace ast {
     class IdentExpr : public Expr {
     public:
         std::string Name;
+        // Set by sema to the full name of the global variable or the function
+        // it names; empty for a local variable or a built-in.
+        std::string FullName;
 
         IdentExpr(std::string Name) : Name(std::move(Name)) {}
         void accept(Visitor& v) override { v.visit(*this); }

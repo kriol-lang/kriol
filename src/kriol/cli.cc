@@ -373,31 +373,28 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
         result.diagnostics = std::move(source.errors);
         return result;
     }
-    const std::unique_ptr<ast::BlockSttmt> ProgramNode = std::move(source.program);
+    SourceModules modules;
+    modules.push_back({"", sourceName, std::move(source.program)});
 
-    if (ProgramNode)
+    kriol::sema::SemanticAnalyzer sema;
+    sema.Check(modules);
+    if (sema.HasErrors())
     {
-        kriol::sema::SemanticAnalyzer sema;
-        sema.SetSourceFile(sourceName);
-        sema.Check(ProgramNode.get());
-        if (sema.HasErrors())
-        {
-            result.diagnostics = sema.GetErrors();
-            return result;
-        }
-        if (options.strict && !sema.GetWarnings().empty())
-        {
-            result.diagnostics = sema.GetWarnings();
-            return result;
-        }
-        result.warnings = sema.GetWarnings();
+        result.diagnostics = sema.GetErrors();
+        return result;
     }
+    if (options.strict && !sema.GetWarnings().empty())
+    {
+        result.diagnostics = sema.GetWarnings();
+        return result;
+    }
+    result.warnings = sema.GetWarnings();
 
     ast::CodegenTarget Target = ResolveTarget(options.target);
 
     ast::CodeGenVisitor codegenVisitor(sourceName);
     codegenVisitor.CurrentTarget = Target;
-    if (ProgramNode) ProgramNode->accept(codegenVisitor);
+    codegenVisitor.emitProgram(modules);
 
     if (options.emitIR)
     {

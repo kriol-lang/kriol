@@ -6,6 +6,7 @@
 #include "constants.hh"
 #include "prelude.hh"
 #include "global_init_order.hh"
+#include "source_module.hh"
 
 #include <memory>
 #include <string>
@@ -36,10 +37,10 @@ namespace sema {
             bool canFail = false;
         };
 
-        // Known user-defined functions (name -> signature)
+        // Known user-defined functions (full name -> signature)
         std::unordered_map<std::string, FuncInfo> FunctionTable;
 
-        // Known record types (name -> fields), including the built-in Erru
+        // Known record types (full name -> fields), including the built-in Erru
         std::unordered_map<std::string, RecordInfo> RecordTable;
         std::unique_ptr<ast::MoldaDeclSttmt> ErrorTypeDecl = prelude::makeErrorTypeDecl();
 
@@ -79,6 +80,8 @@ namespace sema {
         // Aggregate literals codegen builds in their destination instead of a stack temporary.
         std::unordered_set<const ast::Expr*> InPlaceLiterals;
 
+        // For the globals of the current file: those of the files it imports
+        // already have their values when its own are initialized.
         GlobalInitOrder InitOrder;
 
         // Collected errors
@@ -87,12 +90,12 @@ namespace sema {
         // Collected warnings: problems that do not stop compilation
         std::vector<std::string> Warnings;
 
-        // Source file name, used for error location prefixes
-        std::string SourceFile;
+        // The file being analysed
+        const SourceModule* CurrentModule = nullptr;
 
         // The "file:line: erro: " and "file:line: aviso: " message prefixes.
-        std::string errLoc(int lineNum) const { return DiagnosticPrefix(SourceFile, lineNum, "erro"); }
-        std::string warnLoc(int lineNum) const { return DiagnosticPrefix(SourceFile, lineNum, "aviso"); }
+        std::string errLoc(int lineNum) const { return DiagnosticPrefix(CurrentModule->SourceFile, lineNum, "erro"); }
+        std::string warnLoc(int lineNum) const { return DiagnosticPrefix(CurrentModule->SourceFile, lineNum, "aviso"); }
 
         // --- scope helpers ---
         void pushScope() {
@@ -150,6 +153,8 @@ namespace sema {
         bool atModuleScope() const { return FunctionDepth == 0 && SymbolScopes.size() == 1; }
         bool isGlobalName(const std::string& name) const;
         void noteVarUse(const std::string& name, int lineNum);
+        // The type of the variable `ident` names, or nothing when there is none.
+        std::optional<Type> resolveVariable(ast::IdentExpr& ident, int lineNum);
         void noteUserCall(const std::string& callee, int lineNum);
 
         // The call under any parentheses, or null if `expr` is not a call.
@@ -166,7 +171,13 @@ namespace sema {
         // `builtin` skips the reserved-name check, which rejects user
         // declarations of built-in types.
         void registerRecord(ast::MoldaDeclSttmt& node, bool builtin = false);
-        bool validateTypeKnown(const Type& type, int lineNum, const std::string& context);
+        void checkModule(const SourceModule& module);
+        // The full name of the record a type name in the source stands for, or
+        // nothing when there is none. A full name stands for itself.
+        std::optional<std::string> resolveRecordName(const std::string& name) const;
+        // Gives the records in `type` their full names. Returns false after
+        // reporting one that does not exist.
+        bool resolveType(Type& type, int lineNum, const std::string& context);
 
         // Approximate storage size of a value of `type` (ignores padding),
         // saturating instead of overflowing for huge arrays.
@@ -209,15 +220,12 @@ namespace sema {
     public:
         SemanticAnalyzer() = default;
 
-        // Entry point: walk the whole program AST and collect errors.
-        void Check(ast::BlockSttmt* program);
+        // Entry point: walk every file of the program and collect errors.
+        void Check(const SourceModules& modules);
 
         bool HasErrors() const { return !Errors.empty(); }
         const std::vector<std::string>& GetErrors() const { return Errors; }
         const std::vector<std::string>& GetWarnings() const { return Warnings; }
-
-        // Sets the source filename included in error location prefixes.
-        void SetSourceFile(const std::string& f) { SourceFile = f; }
 
         // --- visitor overrides ---
         void visit(ast::VarDeclSttmt&      node) override;
