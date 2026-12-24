@@ -34,9 +34,12 @@ function Write-Result([string] $Name, [bool] $Ok, [string] $Detail = '', [string
     }
 }
 
+# A test of more than one file is a folder: main.kr and the modules it imports.
 function Get-Sources([string] $Dir, [string] $Extension) {
     if (-not (Test-Path $Dir)) { return @() }
     Get-ChildItem $Dir -File | Where-Object Extension -eq $Extension | Sort-Object Name
+    Get-ChildItem $Dir -Directory | Sort-Object Name |
+        ForEach-Object { Get-ChildItem $_.FullName -File -Filter "main$Extension" }
 }
 
 function Invoke-Kriol([string[]] $Arguments) {

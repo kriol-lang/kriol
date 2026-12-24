@@ -1,0 +1,4 @@
+// expect: outru.kr:1: erro: importação circular: 'modulu' importa 'outru', que importa 'modulu'
+impristan modulu;
+
+fn inisiu() {}

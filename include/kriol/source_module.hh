@@ -2,15 +2,13 @@
 #define KRIOL_SOURCE_MODULE_HH
 
 #include "ast.hh"
+#include "qualified_name.hh"
 
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace kriol {
-
-// Separates a module from one of its items, in the source and in full names.
-inline constexpr const char* ModuleSeparator = "::";
 
 // One source file of a program.
 struct SourceModule {
@@ -25,7 +23,7 @@ struct SourceModule {
     // The name that tells an item of this file from those of the other files.
     // Those of the main file keep the name they are declared with.
     std::string fullName(const std::string& item) const {
-        return isMain() ? item : Name + ModuleSeparator + item;
+        return qualifiedName(Name, item);
     }
 };
 

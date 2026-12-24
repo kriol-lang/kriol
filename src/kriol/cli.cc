@@ -4,6 +4,8 @@
 #include "../../include/kriol/sema.hh"
 #include "../../include/kriol/constants.hh"
 #include "../../include/kriol/diagnostic.hh"
+#include "../../include/kriol/module_loader.hh"
+#include "../../include/kriol/paths.hh"
 #include "../../include/kriol/words.hh"
 
 #include "../../include/external/argparse.hpp"
@@ -42,13 +44,6 @@ extern void yy_delete_buffer(YY_BUFFER_STATE b);
 
 static std::string g_source_file;
 static std::vector<std::string> g_parse_errors;
-
-// Paths arrive as UTF-8 (main.cc converts the Windows command line), but
-// std::filesystem and the CRT read narrow strings in the ANSI code page there.
-static fs::path PathFromUtf8(const std::string& path)
-{
-    return fs::u8path(path);
-}
 
 static bool IsKnownTarget(const std::string& target)
 {
@@ -143,7 +138,7 @@ static ast::CodegenTarget ResolveTarget(const std::string& target)
 static FILE* OpenFileForRead(const std::string& filename)
 {
 #ifdef _WIN32
-    return _wfopen(PathFromUtf8(filename).c_str(), L"rb");
+    return _wfopen(pathFromUtf8(filename).c_str(), L"rb");
 #else
     return fopen(filename.c_str(), "rb");
 #endif
@@ -275,7 +270,7 @@ cli::ParsedSource cli::KriolLangParserWrapper::ParseCode(
 
 void cli::Compiler::SaveCodeToFile(const std::string& code, const std::string& filename)
 {
-    std::ofstream file(PathFromUtf8(filename), std::ios::binary);
+    std::ofstream file(pathFromUtf8(filename), std::ios::binary);
     if (!file)
         cli::PrintErr("não foi possível criar o ficheiro '" + filename + "': " + std::strerror(errno), 1);
 
@@ -289,7 +284,7 @@ void cli::KriolLangParserWrapper::ParseFile(
     ast::BlockSttmt** program
 )
 {
-    const fs::path path = PathFromUtf8(filename);
+    const fs::path path = pathFromUtf8(filename);
 
     if (!fs::exists(path))
     {
@@ -367,17 +362,15 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
         ? (options.inputKind == CompileInputKind::File ? options.input : "<memory>")
         : options.sourceName;
 
-    ParsedSource source = KriolLangParserWrapper::ParseCode(options.input, options.inputKind, sourceName);
-    if (!source.errors.empty())
+    LoadedProgram program = loadProgram(options.input, options.inputKind, sourceName);
+    if (!program.errors.empty())
     {
-        result.diagnostics = std::move(source.errors);
+        result.diagnostics = std::move(program.errors);
         return result;
     }
-    SourceModules modules;
-    modules.push_back({"", sourceName, std::move(source.program)});
 
     kriol::sema::SemanticAnalyzer sema;
-    sema.Check(modules);
+    sema.Check(program.modules);
     if (sema.HasErrors())
     {
         result.diagnostics = sema.GetErrors();
@@ -394,7 +387,7 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
 
     ast::CodeGenVisitor codegenVisitor(sourceName);
     codegenVisitor.CurrentTarget = Target;
-    codegenVisitor.emitProgram(modules);
+    codegenVisitor.emitProgram(program.modules);
 
     if (options.emitIR)
     {
@@ -418,7 +411,7 @@ cli::CompileResult cli::Compile(const cli::CompileOptions& options)
 
     std::string outfile = options.outfile != "" ? options.outfile : defaultOutfile;
     // Windows only runs programs that carry an .exe extension.
-    if (windowsExecutable && !PathFromUtf8(outfile).has_extension())
+    if (windowsExecutable && !pathFromUtf8(outfile).has_extension())
         outfile += ".exe";
 
     ast::EmitOptions emitOptions = {.Target = Target, .OptLevel = options.optLevel};
@@ -440,7 +433,7 @@ void cli::Compiler::ValidateInput() const
     if (Args.inputKind != CompileInputKind::File || Args.ignoreExtension)
         return;
 
-    const std::string extension = PathFromUtf8(Args.input).extension().u8string();
+    const std::string extension = pathToUtf8(pathFromUtf8(Args.input).extension());
     const bool supported = extension == "." + std::string(KR_STANDARD_FILE_EXTENSION) ||
                            extension == "." + std::string(KR_ALTERNATIVE_FILE_EXTENSION);
     if (!supported)

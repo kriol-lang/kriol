@@ -1,0 +1,51 @@
+// The items of two modules, next to items of this file with the same names.
+impristan matimatika;
+impristan jiometria;
+
+int kontador = 100;
+
+molda Ponto { textu nomi; }
+
+fn soma(int a, int b) int {
+    divolvi 0;
+}
+
+fn deskreve(jiometria::Ponto p) textu {
+    divolvi f"({p.x}, {p.y})";
+}
+
+fn muda(jiometria::Ponto p) jiometria::Ponto {
+    p.x = p.x * 10;
+    divolvi p;
+}
+
+fn inisiu() {
+    mostraln(soma(2, 3), " ", matimatika::soma(2, 3));
+
+    // Neither a local variable nor a global of this file hides an item of a module.
+    int matimatika = 7;
+    int kontador_antigu = matimatika::kontador;
+    matimatika::konta();
+    matimatika::kontador += matimatika;
+    mostraln(kontador, " ", kontador_antigu, " ", matimatika::kontador);
+
+    matimatika::primus[1] = 33;
+    mostraln(matimatika::primus, " ", matimatika::primus[1]);
+
+    Ponto meu = Ponto{nomi = "meu"};
+    jiometria::Ponto p = jiometria::Ponto{x = 1, y = 2};
+    jiometria::Ponto[2] par = [jiometria::orijen(), muda(p)];
+    mostraln(meu.nomi, " ", deskreve(p), " ", deskreve(par[0]), " ", deskreve(par[1]));
+    mostraln(jiometria::rekta.fin.y, " ", jiometria::tamanhu(jiometria::rekta));
+
+    si (int dobru = matimatika::soma(4, 4); dobru > 7) {
+        mostraln(f"{matimatika::soma(dobru, 1)}");
+    }
+
+    spia {
+        mostraln(matimatika::dividi(9, 3));
+        mostraln(matimatika::dividi(1, 0));
+    } oops (err) {
+        mostraln(err.mensagem, " ", err.tipu, " ", err.linha);
+    }
+}

@@ -1,0 +1,8 @@
+// expect: main.kr:7: erro: não se pode guardar um valor do tipo 'Ponto' na variável 'p', que é do tipo 'modulu::Ponto'
+impristan modulu;
+
+molda Ponto { int x; }
+
+fn inisiu() {
+    modulu::Ponto p = Ponto{x = 1};
+}

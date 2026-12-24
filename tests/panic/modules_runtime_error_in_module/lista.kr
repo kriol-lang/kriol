@@ -1,0 +1,5 @@
+int[3] valoris = [1, 2, 3];
+
+fn elementu(int i) int {
+    divolvi valoris[i];
+}

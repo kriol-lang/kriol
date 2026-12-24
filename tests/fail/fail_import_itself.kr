@@ -1,0 +1,4 @@
+// expect: importação circular: 'fail_import_itself' importa 'fail_import_itself'
+impristan fail_import_itself;
+
+fn inisiu() {}

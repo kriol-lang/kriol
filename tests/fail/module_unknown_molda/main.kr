@@ -1,0 +1,6 @@
+// expect: main.kr:5: erro: o módulo 'modulu' não tem o molde 'Ponto'
+impristan modulu;
+
+fn inisiu() {
+    modulu::Ponto p = modulu::Ponto{x = 1};
+}

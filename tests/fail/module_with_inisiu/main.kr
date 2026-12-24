@@ -1,0 +1,4 @@
+// expect: modulu.kr:1: erro: a função 'inisiu' só pode existir no ficheiro principal, e este é importado como o módulo 'modulu'
+impristan modulu;
+
+fn inisiu() {}

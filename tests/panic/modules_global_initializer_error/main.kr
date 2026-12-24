@@ -1,0 +1,6 @@
+// expect: valor.kr:2: erro de execução: divisão por zero
+impristan valor;
+
+fn inisiu() {
+    mostraln(valor::rezultadu);
+}

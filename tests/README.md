@@ -41,6 +41,21 @@ again as wasm32-wasi modules through `tests/wasm/run_wasi.mjs`.
 - `runtime/`: C runtime tests, currently focused on garbage-collector stress.
 - `fuzz/`: Fuzzing harnesses and deterministic smoke/random fuzz runners.
 
+## Tests With Several Files
+
+A test of modules is a folder instead of a file. Its program is `main.kr`, and
+the modules it imports sit next to it:
+
+```text
+tests/pass/modules_items/
+  main.kr           the program, with its fixtures and `// expect:` lines
+  main.kr.stdout
+  matimatika.kr     imported with `impristan matimatika;`
+```
+
+The runner compiles `main.kr`, and only that file declares `inisiu`. This works
+in `pass/`, `panic/` and `fail/`.
+
 ## Pass Tests
 
 Files in `tests/pass/*.kr` are compiled to a temporary native executable and

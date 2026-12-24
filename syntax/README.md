@@ -42,7 +42,7 @@ import grammar from 'kriol-syntax/kriol.tmLanguage.json' with { type: 'json' };
 | `name`, `scopeName` | `kriol`, `source.kriol` |
 | `fileExtensions` | `kriol`, `kr` |
 | `comments` | `{ line: '//', block: ['/*', '*/'] }` |
-| `declarationKeywords` | `fn`, `molda`, `inpristan` |
+| `declarationKeywords` | `fn`, `molda`, `impristan` |
 | `controlKeywords` | `si`, `sinon`, `pa`, `nkuantu`, `kebra`, `kontinua`, `divolvi`, `lansa`, `spia`, `oops`, `sempri` |
 | `keywords` | both lists above |
 | `builtinTypes` | `num`, `int`, `bool`, `textu`, `i8` … `u64`, `f32`, `f64`, `isize`, `usize` |

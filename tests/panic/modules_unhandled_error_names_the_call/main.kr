@@ -1,0 +1,6 @@
+// expect: main.kr:5: erro não tratado: falhou
+impristan falha;
+
+fn inisiu() {
+    falha::tenta_falha();
+}

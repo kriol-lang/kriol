@@ -1,0 +1,6 @@
+// expect: lista.kr:4: erro de execução: o índice 9 está fora do array, que vai de 0 a 2
+impristan lista;
+
+fn inisiu() {
+    mostraln(lista::elementu(9));
+}

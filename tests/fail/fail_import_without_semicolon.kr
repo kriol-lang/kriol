@@ -1,0 +1,4 @@
+// expect: fail_import_without_semicolon.kr:2: erro: falta ';' no fim desta linha
+impristan nada
+
+fn inisiu() {}

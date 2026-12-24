@@ -1,0 +1,6 @@
+// expect: main.kr:5: erro: o módulo 'outru' não foi importado
+impristan modulu;
+
+fn inisiu() {
+    mostraln(outru::x);
+}

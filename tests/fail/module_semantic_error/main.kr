@@ -1,0 +1,4 @@
+// expect: modulu.kr:2: erro: a variável 'nada' não foi declarada
+impristan modulu;
+
+fn inisiu() {}

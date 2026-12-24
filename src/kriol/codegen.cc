@@ -1221,10 +1221,6 @@ void CodeGenVisitor::visit(MemberAccessExpr& node) {
         : Builder->CreateLoad(field.Type, field.Ptr, "field." + node.Member);
 }
 
-void CodeGenVisitor::visit(QualifiedAccessExpr& node) {
-    LastValue = nullptr;
-}
-
 void CodeGenVisitor::visit(ArrayLiteralExpr& node) {
     LastValue = node.ResolvedType.isArray() ? emitAggregateAddress(&node, node.ResolvedType) : nullptr;
 }
@@ -2110,7 +2106,7 @@ void CodeGenVisitor::visit(ForSttmt& node) {
 }
 
 void CodeGenVisitor::visit(ImportSttmt&) {
-    // TODO: Implement module imports
+    // The files a program imports are emitted on their own, before it.
 }
 
 void CodeGenVisitor::visit(CastExpr& node) {

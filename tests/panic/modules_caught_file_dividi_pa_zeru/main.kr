@@ -1,0 +1,10 @@
+// expect: falha.kr|8
+impristan falha;
+
+fn inisiu() {
+    spia {
+        falha::dividi_pa_zeru();
+    } oops (err) {
+        paniku(f"{err.fixeru}|{err.linha}");
+    }
+}

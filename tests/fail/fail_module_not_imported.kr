@@ -1,0 +1,4 @@
+// expect: o módulo 'nada' não foi importado; acrescenta 'impristan nada;' no início do ficheiro
+fn inisiu() {
+    nada::soma();
+}

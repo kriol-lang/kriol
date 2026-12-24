@@ -40,6 +40,9 @@ namespace sema {
         // Known user-defined functions (full name -> signature)
         std::unordered_map<std::string, FuncInfo> FunctionTable;
 
+        // The global variables declared so far, in every file (full name -> type)
+        std::unordered_map<std::string, Type> GlobalTable;
+
         // Known record types (full name -> fields), including the built-in Erru
         std::unordered_map<std::string, RecordInfo> RecordTable;
         std::unique_ptr<ast::MoldaDeclSttmt> ErrorTypeDecl = prelude::makeErrorTypeDecl();
@@ -92,6 +95,8 @@ namespace sema {
 
         // The file being analysed
         const SourceModule* CurrentModule = nullptr;
+        // The modules the file being analysed imports
+        std::unordered_set<std::string> ImportedModules;
 
         // The "file:line: erro: " and "file:line: aviso: " message prefixes.
         std::string errLoc(int lineNum) const { return DiagnosticPrefix(CurrentModule->SourceFile, lineNum, "erro"); }
@@ -153,8 +158,12 @@ namespace sema {
         bool atModuleScope() const { return FunctionDepth == 0 && SymbolScopes.size() == 1; }
         bool isGlobalName(const std::string& name) const;
         void noteVarUse(const std::string& name, int lineNum);
-        // The type of the variable `ident` names, or nothing when there is none.
-        std::optional<Type> resolveVariable(ast::IdentExpr& ident, int lineNum);
+        // The type of the variable `ident` names, or nothing after reporting
+        // that there is none: `undeclared` is the error for a name of this file.
+        std::optional<Type> resolveVariable(ast::IdentExpr& ident, int lineNum, const std::string& undeclared);
+        // The signature of the function `callee` names, or null after reporting
+        // that there is none.
+        const FuncInfo* resolveFunction(ast::IdentExpr& callee, int lineNum);
         void noteUserCall(const std::string& callee, int lineNum);
 
         // The call under any parentheses, or null if `expr` is not a call.
@@ -172,11 +181,19 @@ namespace sema {
         // declarations of built-in types.
         void registerRecord(ast::MoldaDeclSttmt& node, bool builtin = false);
         void checkModule(const SourceModule& module);
-        // The full name of the record a type name in the source stands for, or
-        // nothing when there is none. A full name stands for itself.
-        std::optional<std::string> resolveRecordName(const std::string& name) const;
-        // Gives the records in `type` their full names. Returns false after
-        // reporting one that does not exist.
+        void registerImports(const SourceModule& module);
+        void reportMisplacedImport(int lineNum);
+        // Reports an error unless this file imports `module`, to use its `item`.
+        bool requireImported(const std::string& module, const std::string& item, int lineNum);
+        void reportMissingItem(const std::string& module, const std::string& kind, const std::string& item,
+                               int lineNum);
+        // The full name of the record that `name` stands for in the source, or
+        // nothing after reporting that there is none: `undeclared` is the error
+        // for a name of this file.
+        std::optional<std::string> resolveRecordName(const std::string& name, int lineNum,
+                                                     const std::string& undeclared);
+        // Gives the records in `type` their full names, so it takes each type of
+        // the source only once. Returns false after reporting one that does not exist.
         bool resolveType(Type& type, int lineNum, const std::string& context);
 
         // Approximate storage size of a value of `type` (ignores padding),
@@ -214,8 +231,12 @@ namespace sema {
                              const std::string& context);
 
         // Adds an error message to the error list
-        void addError(const std::string& msg) { Errors.push_back(msg); }
-        void addWarning(const std::string& msg) { Warnings.push_back(msg); }
+        void addError(const std::string& msg) { Errors.push_back(asWrittenInFile(msg)); }
+        void addWarning(const std::string& msg) { Warnings.push_back(asWrittenInFile(msg)); }
+
+        // Types carry the full names of their records, but a file names its own
+        // without the module: takes it out of the names quoted in a message.
+        std::string asWrittenInFile(std::string message) const;
 
     public:
         SemanticAnalyzer() = default;
@@ -246,7 +267,6 @@ namespace sema {
         void visit(ast::ParExpr&           node) override;
         void visit(ast::ArrayAccessExpr&   node) override;
         void visit(ast::MemberAccessExpr&  node) override;
-        void visit(ast::QualifiedAccessExpr& node) override;
         void visit(ast::ArrayLiteralExpr&  node) override;
         void visit(ast::ArrayRepeatExpr&   node) override;
         void visit(ast::RecordLiteralExpr& node) override;

@@ -302,7 +302,6 @@ namespace ast {
         void visit(ParExpr&           node) override;
         void visit(ArrayAccessExpr&   node) override;
         void visit(MemberAccessExpr&  node) override;
-        void visit(QualifiedAccessExpr& node) override;
         void visit(ArrayLiteralExpr&  node) override;
         void visit(ArrayRepeatExpr&   node) override;
         void visit(RecordLiteralExpr& node) override;

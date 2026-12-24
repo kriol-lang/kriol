@@ -2,6 +2,7 @@
     #include "include/kriol/ast.hh"
     #include "include/kriol/cli.hh"
     #include "include/kriol/constants.hh"
+    #include "include/kriol/qualified_name.hh"
 
     #include <algorithm>
     #include <iterator>
@@ -101,7 +102,7 @@
 %token<string> TYPE_NUM TYPE_BOOL TYPE_INT TYPE_TEXTU TYPE_PRIMITIVE
 %token<token>  DIVOLVI "divolvi" PA "pa" LANSA "lansa"
 %token<token>  SPIA "spia" OOPS "oops" SEMPRI "sempri"
-%token<token>  NKUANTU "nkuantu" SI "si" SINON "sinon" IMPRISTAN "inpristan"
+%token<token>  NKUANTU "nkuantu" SI "si" SINON "sinon" IMPRISTAN "impristan"
 %token<token> KEBRA "kebra" CONTINUA "kontinua" DOT "." COLONCOLON "::" RPAR ")" LPAR "("
 %token<token> FN "fn" MOLDA "molda" NOT "!"
 %token<token> FSTR_START "f-string" FSTR_END "end of f-string" FSTR_LBRACE "start of interpolation" FSTR_RBRACE "end of interpolation"
@@ -116,7 +117,7 @@
              function_declaration declaration control_initializer control_initializer_statement
              if_initializer molda_declaration statement import_statement spia_statement
 %type<block> compound_statement statements else_then
-%type<string> declarator identifier type_specifier assignment_operator single_import oops_binding
+%type<string> declarator identifier type_specifier molda_name assignment_operator oops_binding
 %type<vardecl> parameter_declaration molda_field_declaration
 %type<dims> array_dims
 %type<molda> molda_field_declarations
@@ -145,8 +146,13 @@ type_specifier : TYPE_NUM { $$ = $1; }
                | TYPE_INT { $$ = $1; }
                | TYPE_TEXTU { $$ = $1; }
                | TYPE_PRIMITIVE { $$ = $1; }
-               | TYPE_IDENT { $$ = $1; }
+               | molda_name { $$ = $1; }
                ;
+
+// A molde of this file, or one of an imported module.
+molda_name : TYPE_IDENT { $$ = $1; }
+           | IDENT COLONCOLON TYPE_IDENT { $$ = new std::string(qualifiedName(*$1, *$3)); delete $1; delete $3; }
+           ;
 
 constant : INT_LIT   { auto lit = new ast::LiteralExpr(Type::Integer(), *$1); lit->LineNum = @$.first_line; $$ = lit; delete $1; }
          | FLOAT_LIT { auto lit = new ast::LiteralExpr(Type::Number(),  *$1); lit->LineNum = @$.first_line; $$ = lit; delete $1; }
@@ -175,7 +181,7 @@ declaration : control_initializer SEMIC { $$ = $1; }
 
 control_initializer : type_specifier declarator ASSIGN initializer { auto d = new ast::VarDeclSttmt(Type::FromName(*$1), *$2, std::unique_ptr<ast::Expr>($4)); d->LineNum = @$.first_line; $$ = d; delete $1; delete $2; }
                     | if_initializer_type_specifier array_dims declarator ASSIGN initializer { auto d = kriol_make_array_decl(*$1, *$2, *$3); d->Value = std::unique_ptr<ast::Expr>($5); d->LineNum = @$.first_line; $$ = d; delete $1; delete $2; delete $3; }
-                    | TYPE_IDENT array_dims declarator ASSIGN initializer { auto d = kriol_make_array_decl(*$1, *$2, *$3); d->Value = std::unique_ptr<ast::Expr>($5); d->LineNum = @$.first_line; $$ = d; delete $1; delete $2; delete $3; }
+                    | molda_name array_dims declarator ASSIGN initializer { auto d = kriol_make_array_decl(*$1, *$2, *$3); d->Value = std::unique_ptr<ast::Expr>($5); d->LineNum = @$.first_line; $$ = d; delete $1; delete $2; delete $3; }
                     ;
 
 control_initializer_statement : expression { auto n = new ast::ExprSttmt(std::unique_ptr<ast::Expr>($1)); n->LineNum = @$.first_line; $$ = n; }
@@ -312,13 +318,13 @@ postfix_expression : primary_atom { $$ = $1; }
                    | postfix_expression LPAR RPAR { auto n = new ast::FunCallExpr(std::unique_ptr<ast::Expr>($1), nullptr); n->LineNum = @$.first_line; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
                    | postfix_expression LBRAC expression RBRAC { auto n = new ast::ArrayAccessExpr(std::unique_ptr<ast::Expr>($1), std::unique_ptr<ast::Expr>($3)); n->LineNum = @$.first_line; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
                    | postfix_expression DOT IDENT { auto n = new ast::MemberAccessExpr(std::unique_ptr<ast::Expr>($1), *$3); n->LineNum = @$.first_line; delete $3; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
-                   | postfix_expression COLONCOLON IDENT { auto n = new ast::QualifiedAccessExpr(std::unique_ptr<ast::Expr>($1), *$3); n->LineNum = @$.first_line; delete $3; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
                    ;
 
 primary_atom : record_literal { $$ = $1; }
              | if_initializer_type_specifier COLONCOLON IDENT LPAR argument_list RPAR { auto n = new ast::TypeCallExpr(Type::FromName(*$1), *$3, std::unique_ptr<ast::FuncCallArgs>($5)); n->LineNum = @$.first_line; delete $1; delete $3; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
              | if_initializer_type_specifier COLONCOLON IDENT LPAR RPAR { auto n = new ast::TypeCallExpr(Type::FromName(*$1), *$3, nullptr); n->LineNum = @$.first_line; delete $1; delete $3; $$ = n; }
              | typed_array_initializer { $$ = $1; }
+             | IDENT COLONCOLON IDENT { auto n = new ast::IdentExpr(*$3); n->Module = *$1; n->LineNum = @$.first_line; $$ = n; delete $1; delete $3; }
              | IDENT { auto n = new ast::IdentExpr(*$1); n->LineNum = @$.first_line; $$ = n; delete $1; }
              | constant { $$ = $1; }
              | LPAR expression RPAR { auto n = new ast::ParExpr(std::unique_ptr<ast::Expr>($2)); n->LineNum = @$.first_line; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }
@@ -397,11 +403,8 @@ statement : expression_statement { $$ = $1; }
           | error SEMIC { $$ = nullptr; }
           ;
 
-import_statement : IMPRISTAN single_import { auto n = new ast::ImportSttmt(*$2); n->LineNum = @$.first_line; $$ = n; delete $2; }
+import_statement : IMPRISTAN IDENT SEMIC { auto n = new ast::ImportSttmt(*$2); n->LineNum = @$.first_line; $$ = n; delete $2; }
                  ;
-
-single_import : STR_LIT { $$ = $1; }
-              ;
 
 expression_statement : expression SEMIC { $$ = new ast::ExprSttmt(std::unique_ptr<ast::Expr>($1)); $$->LineNum = @$.first_line; }
                      | SEMIC { $$ = new ast::ExprSttmt(nullptr); $$->LineNum = @$.first_line; }
@@ -458,12 +461,12 @@ jump_statement : KEBRA SEMIC { auto n = new ast::JumpSttmt("kebra"); n->LineNum 
                | DIVOLVI SEMIC { auto n = new ast::ReturnSttmt(nullptr); n->LineNum = @$.first_line; $$ = n; }
                ;
 
-record_literal : TYPE_IDENT LCURLY record_field_initializers RCURLY { auto* n = static_cast<ast::RecordLiteralExpr*>($3); n->TypeName = *$1; n->LineNum = @$.first_line; $$ = n; delete $1; }
-               | TYPE_IDENT LCURLY RCURLY { auto n = new ast::RecordLiteralExpr(*$1); n->LineNum = @$.first_line; $$ = n; delete $1; }
+record_literal : molda_name LCURLY record_field_initializers RCURLY { auto* n = static_cast<ast::RecordLiteralExpr*>($3); n->TypeName = *$1; n->LineNum = @$.first_line; $$ = n; delete $1; }
+               | molda_name LCURLY RCURLY { auto n = new ast::RecordLiteralExpr(*$1); n->LineNum = @$.first_line; $$ = n; delete $1; }
                ;
 
 typed_array_initializer : LPAR if_initializer_type_specifier LBRAC RBRAC RPAR array_initializer { auto* lit = static_cast<ast::ArrayLiteralExpr*>($6); lit->SetExplicitElementType(Type::FromName(*$2)); lit->LineNum = @$.first_line; $$ = lit; delete $2; }
-                        | LPAR TYPE_IDENT LBRAC RBRAC RPAR array_initializer { auto* lit = static_cast<ast::ArrayLiteralExpr*>($6); lit->SetExplicitElementType(Type::FromName(*$2)); lit->LineNum = @$.first_line; $$ = lit; delete $2; }
+                        | LPAR molda_name LBRAC RBRAC RPAR array_initializer { auto* lit = static_cast<ast::ArrayLiteralExpr*>($6); lit->SetExplicitElementType(Type::FromName(*$2)); lit->LineNum = @$.first_line; $$ = lit; delete $2; }
                         ;
 
 record_field_initializers : IDENT ASSIGN initializer { auto n = new ast::RecordLiteralExpr(""); n->AddField(*$1, std::unique_ptr<ast::Expr>($3)); n->LineNum = @$.first_line; delete $1; KRIOL_CHECK_DEPTH(n, @$.first_line); $$ = n; }

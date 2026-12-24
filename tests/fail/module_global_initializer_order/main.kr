@@ -1,0 +1,4 @@
+// expect: modulu.kr:1: erro: o valor inicial de 'a' chama 'f', que usa a variável 'b' antes de ela receber o seu valor inicial
+impristan modulu;
+
+fn inisiu() {}

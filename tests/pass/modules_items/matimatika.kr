@@ -1,0 +1,17 @@
+int kontador = 1;
+int[3] primus = [2, 3, 5];
+
+fn soma(int a, int b) int {
+    divolvi a + b;
+}
+
+fn konta() {
+    kontador += 1;
+}
+
+fn dividi(int a, int b) int: Erru {
+    si b == 0 {
+        lansa Erru{mensagem = "divizon pa zeru"};
+    }
+    divolvi a / b;
+}
